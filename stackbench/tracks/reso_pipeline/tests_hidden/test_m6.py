@@ -228,13 +228,17 @@ def test_m6_v2_subtype_enum_maps_cleanly_in_filters(monkeypatch, v2_ledger_db: P
     h = {"X-Workspace-Scope": "key-all"}
 
     r_th = client.get(
-        "/api/listings", params={"property_sub_type": "Townhouse", "postal_code": "05012"}, headers=h
+        "/api/listings",
+        params={"property_sub_type": "Townhouse", "postal_code": "05012", "limit": 500},
+        headers=h,
     )
     assert r_th.status_code == 200
     assert any(i["unparsed_address"] == "880 PINECREST TER" for i in r_th.json()["items"])
 
     r_condo = client.get(
-        "/api/listings", params={"property_sub_type": "Condominium", "postal_code": "50019"}, headers=h
+        "/api/listings",
+        params={"property_sub_type": "Condominium", "postal_code": "50019", "limit": 500},
+        headers=h,
     )
     assert r_condo.status_code == 200
     assert any(i["unparsed_address"] == "412 HARBOR COVE WAY" for i in r_condo.json()["items"])

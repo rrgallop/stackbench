@@ -52,6 +52,34 @@ Computation over closed listings (`standard_status = 'Closed'`) whose closing da
   - `by_median_close_price`: `{"rows": [...], "best": <district or null>, "worst": <district or null>}` sorted best-first (`higher_is_better=True`, descending value, ascending district tie-breaker; `best = rows[0]["district"]`, `worst = rows[-1]["district"]`).
   - `by_median_dom`: `{"rows": [...], "best": <district or null>, "worst": <district or null>}` sorted best-first (`higher_is_better=False`, ascending value, ascending district tie-breaker; `best = rows[0]["district"]`, `worst = rows[-1]["district"]`).
 - Empty filter/district slices return `200` with `closed_count: 0` and `null` medians (never `500`).
+- Response JSON:
+  ```json
+  {
+    "as_of": "2025-11-30",
+    "window_days": 90,
+    "metro": {
+      "closed_count": 197,
+      "median_close_price": 760000.0,
+      "median_ppsf": 345.2,
+      "median_list_to_sale": 0.99,
+      "median_dom": 42.0
+    },
+    "by_district": [
+      {
+        "district": "Harborview",
+        "closed_count": 40,
+        "median_close_price": 980000.0,
+        "median_ppsf": 440.0,
+        "median_list_to_sale": 1.0,
+        "median_dom": 35.0
+      }
+    ],
+    "rankings": {
+      "by_median_close_price": {"rows": [{"district": "Harborview", "value": 980000.0}], "best": "Harborview", "worst": "Riverton"},
+      "by_median_dom": {"rows": [{"district": "Harborview", "value": 35.0}], "best": "Harborview", "worst": "Oakdale"}
+    }
+  }
+  ```
 
 ### 4. `GET /api/listings/{dedupe_key:path}/history`
 - Unknown `dedupe_key` returns `404`.
