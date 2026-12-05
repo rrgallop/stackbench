@@ -1,0 +1,374 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+import httpx
+
+from stackbench.schema import StepTelemetry
+
+DEFAULT_BASE_URL = "http://localhost:8000/v1"
+
+MARKUP_LEAK_RE = re.compile(
+    r"<\s*/?\s*(?:tool_call|arg_key|arg_value|function_call|tool_calls?)\b|<\|[a-z_]+\|>",
+    re.IGNORECASE,
+)
+
+
+def estimate_tokens(text: str) -> int:
+    if not text:
+        return 0
+    return max(1, round(len(text) / 4))
+
+
+def estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
+    total = 0
+    for msg in messages:
+        content = msg.get("content")
+        if isinstance(content, str):
+            total += estimate_tokens(content) + 4
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    total += estimate_tokens(part["text"])
+                else:
+                    total += 85
+            total += 4
+        else:
+            total += 4
+    return total
+
+
+def detect_markup_leaks(text: str) -> list[str]:
+    if not text:
+        return []
+    return [m.group(0) for m in MARKUP_LEAK_RE.finditer(text)]
+
+
+class InfraError(RuntimeError):
+    def __init__(self, error_type: str, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.error_type = error_type
+        self.status_code = status_code
+
+
+@dataclass
+class ToolCall:
+    id: str
+    name: str
+    arguments_raw: str
+    arguments: dict[str, Any] | None = None
+    malformed: bool = False
+
+
+@dataclass
+class ChatResponse:
+    content: str
+    reasoning: str
+    tool_calls: list[ToolCall]
+    telemetry: StepTelemetry
+    raw_usage: dict[str, Any] = field(default_factory=dict)
+
+
+class OpenAICompatClient:
+    """Streaming OpenAI-compatible /v1/chat/completions client with per-step telemetry."""
+
+    def __init__(
+        self,
+        base_url: str | None = None,
+        model: str = "local-model",
+        api_key: str | None = None,
+        timeout_s: float = 600.0,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        resolved_url = base_url or os.environ.get("BENCH_BASE_URL") or DEFAULT_BASE_URL
+        self.base_url = resolved_url.rstrip("/")
+        self.model = model
+        self.api_key = (
+            api_key
+            or os.environ.get("BENCH_API_KEY")
+            or os.environ.get("OPENAI_API_KEY")
+            or ""
+        )
+        self.timeout_s = timeout_s
+        self._transport = transport
+        self._supports_stream_options = True
+
+    def _build_headers(self) -> dict[str, str]:
+        headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        return headers
+
+    def chat(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        max_tokens: int | None = None,
+        seed: int | None = None,
+        extra_body: dict[str, Any] | None = None,
+        model: str | None = None,
+    ) -> ChatResponse:
+        payload: dict[str, Any] = {
+            "model": model or self.model,
+            "messages": messages,
+            "stream": True,
+        }
+        if self._supports_stream_options:
+            payload["stream_options"] = {"include_usage": True}
+        if tools is not None:
+            payload["tools"] = tools
+        if tool_choice is not None:
+            payload["tool_choice"] = tool_choice
+        if temperature is not None:
+            payload["temperature"] = temperature
+        if top_p is not None:
+            payload["top_p"] = top_p
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
+        if seed is not None:
+            payload["seed"] = seed
+        if extra_body:
+            payload.update(extra_body)
+
+        declared_tool_names: set[str] = set()
+        if tools:
+            for tool in tools:
+                fn = tool.get("function") if isinstance(tool, dict) else None
+                if isinstance(fn, dict) and isinstance(fn.get("name"), str):
+                    declared_tool_names.add(fn["name"])
+
+        try:
+            return self._stream_once(payload, messages, declared_tool_names)
+        except _StreamOptionsRejected:
+            self._supports_stream_options = False
+            payload.pop("stream_options", None)
+            return self._stream_once(payload, messages, declared_tool_names)
+
+    def _stream_once(
+        self,
+        payload: dict[str, Any],
+        messages: list[dict[str, Any]],
+        declared_tool_names: set[str],
+    ) -> ChatResponse:
+        url = f"{self.base_url}/chat/completions"
+        t_start = time.perf_counter()
+        ttft_s: float | None = None
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        tool_acc: dict[int, dict[str, str]] = {}
+        finish_reason: str | None = None
+        raw_usage: dict[str, Any] = {}
+
+        timeout = httpx.Timeout(connect=30.0, read=self.timeout_s, write=60.0, pool=30.0)
+        client_kwargs: dict[str, Any] = {"timeout": timeout}
+        if self._transport is not None:
+            client_kwargs["transport"] = self._transport
+
+        try:
+            with httpx.Client(**client_kwargs) as http:
+                with http.stream("POST", url, headers=self._build_headers(), json=payload) as resp:
+                    if resp.status_code == 400 and "stream_options" in payload:
+                        body_text = resp.read().decode("utf-8", errors="replace")
+                        if "stream_options" in body_text.lower():
+                            raise _StreamOptionsRejected(body_text)
+                        raise InfraError(
+                            "http_error",
+                            f"HTTP 400 from endpoint: {body_text[:400]}",
+                            status_code=400,
+                        )
+                    if resp.status_code >= 400:
+                        body_text = resp.read().decode("utf-8", errors="replace")
+                        raise InfraError(
+                            "http_error",
+                            f"HTTP {resp.status_code} from endpoint: {body_text[:400]}",
+                            status_code=resp.status_code,
+                        )
+
+                    for line in resp.iter_lines():
+                        if not line:
+                            continue
+                        if not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if not data_str or data_str == "[DONE]":
+                            if data_str == "[DONE]":
+                                break
+                            continue
+                        try:
+                            chunk = json.loads(data_str)
+                        except json.JSONDecodeError as exc:
+                            raise InfraError("stream_error", f"Invalid SSE JSON frame: {exc}") from exc
+
+                        if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
+                            raw_usage = chunk["usage"]
+
+                        choices = chunk.get("choices") or []
+                        if not choices:
+                            continue
+                        choice = choices[0]
+                        if choice.get("finish_reason") is not None:
+                            finish_reason = str(choice["finish_reason"])
+                        delta = choice.get("delta") or {}
+
+                        c_delta = delta.get("content")
+                        if isinstance(c_delta, str) and c_delta:
+                            if ttft_s is None:
+                                ttft_s = time.perf_counter() - t_start
+                            content_parts.append(c_delta)
+
+                        r_delta = delta.get("reasoning_content")
+                        if not isinstance(r_delta, str) or not r_delta:
+                            r_delta = delta.get("reasoning")
+                        if isinstance(r_delta, str) and r_delta:
+                            if ttft_s is None:
+                                ttft_s = time.perf_counter() - t_start
+                            reasoning_parts.append(r_delta)
+
+                        tc_deltas = delta.get("tool_calls")
+                        if isinstance(tc_deltas, list) and tc_deltas:
+                            if ttft_s is None:
+                                ttft_s = time.perf_counter() - t_start
+                            for tc in tc_deltas:
+                                idx = int(tc.get("index", 0))
+                                slot = tool_acc.setdefault(
+                                    idx, {"id": "", "name": "", "arguments": ""}
+                                )
+                                if tc.get("id"):
+                                    slot["id"] = str(tc["id"])
+                                fn = tc.get("function") or {}
+                                if fn.get("name"):
+                                    slot["name"] += str(fn["name"])
+                                if fn.get("arguments"):
+                                    slot["arguments"] += str(fn["arguments"])
+        except _StreamOptionsRejected:
+            raise
+        except InfraError:
+            raise
+        except httpx.TimeoutException as exc:
+            raise InfraError("timeout", f"Request timed out after {self.timeout_s}s: {exc}") from exc
+        except httpx.HTTPError as exc:
+            raise InfraError("connection_error", f"HTTP transport error: {exc}") from exc
+
+        total_s = time.perf_counter() - t_start
+        content = "".join(content_parts)
+        reasoning = "".join(reasoning_parts)
+
+        tool_calls: list[ToolCall] = []
+        malformed_tool_args = 0
+        undeclared_tools: list[str] = []
+        for idx in sorted(tool_acc):
+            slot = tool_acc[idx]
+            raw_args = slot["arguments"]
+            parsed_args: dict[str, Any] | None = None
+            malformed = False
+            if raw_args.strip():
+                try:
+                    loaded = json.loads(raw_args)
+                    if isinstance(loaded, dict):
+                        parsed_args = loaded
+                    else:
+                        malformed = True
+                except json.JSONDecodeError:
+                    malformed = True
+            else:
+                parsed_args = {}
+
+            if malformed:
+                malformed_tool_args += 1
+            if declared_tool_names and slot["name"] not in declared_tool_names:
+                undeclared_tools.append(slot["name"])
+            tool_calls.append(
+                ToolCall(
+                    id=slot["id"] or f"call_{idx}",
+                    name=slot["name"],
+                    arguments_raw=raw_args,
+                    arguments=parsed_args,
+                    malformed=malformed,
+                )
+            )
+
+        usage_estimated = False
+        prompt_tokens = _int_or_none(raw_usage.get("prompt_tokens"))
+        completion_tokens = _int_or_none(raw_usage.get("completion_tokens"))
+        details = raw_usage.get("completion_tokens_details")
+        reasoning_from_usage = (
+            _int_or_none(details.get("reasoning_tokens"))
+            if isinstance(details, dict)
+            else None
+        )
+
+        if prompt_tokens is None:
+            prompt_tokens = estimate_messages_tokens(messages)
+            usage_estimated = True
+
+        tool_text = "".join(tc.name + tc.arguments_raw for tc in tool_calls)
+        if completion_tokens is None:
+            completion_tokens = (
+                estimate_tokens(content) + estimate_tokens(reasoning) + estimate_tokens(tool_text)
+            )
+            usage_estimated = True
+
+        if reasoning_from_usage is not None:
+            reasoning_tokens = reasoning_from_usage
+        else:
+            reasoning_tokens = estimate_tokens(reasoning) if reasoning else 0
+            if reasoning_tokens > completion_tokens:
+                reasoning_tokens = completion_tokens
+
+        visible_tokens = max(0, completion_tokens - reasoning_tokens)
+
+        decode_tok_s: float | None = None
+        if ttft_s is not None and completion_tokens > 0:
+            decode_window = total_s - ttft_s
+            if decode_window > 1e-6 and completion_tokens > 1:
+                decode_tok_s = (completion_tokens - 1) / decode_window
+            elif total_s > 1e-6:
+                decode_tok_s = completion_tokens / total_s
+
+        prefill_tok_s: float | None = None
+        if ttft_s is not None and ttft_s > 1e-6 and prompt_tokens > 0:
+            prefill_tok_s = prompt_tokens / ttft_s
+
+        telemetry = StepTelemetry(
+            ttft_s=ttft_s,
+            total_s=total_s,
+            decode_tok_s=decode_tok_s,
+            prefill_tok_s=prefill_tok_s,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            reasoning_tokens=reasoning_tokens,
+            visible_tokens=visible_tokens,
+            usage_estimated=usage_estimated,
+            finish_reason=finish_reason,
+            malformed_tool_args=malformed_tool_args,
+            markup_leaks=detect_markup_leaks(content),
+            undeclared_tools=undeclared_tools,
+        )
+        return ChatResponse(
+            content=content,
+            reasoning=reasoning,
+            tool_calls=tool_calls,
+            telemetry=telemetry,
+            raw_usage=raw_usage,
+        )
+
+
+class _StreamOptionsRejected(Exception):
+    pass
+
+
+def _int_or_none(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    return None

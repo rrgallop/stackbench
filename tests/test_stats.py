@@ -1,0 +1,122 @@
+from __future__ import annotations
+
+import math
+
+from stackbench.stats import (
+    compare_runs,
+    fisher_exact_two_sided,
+    format_comparison_markdown,
+    summarize_records,
+    wilson_ci,
+)
+
+
+def test_wilson_ci_bounds() -> None:
+    assert wilson_ci(0, 0) == (0.0, 0.0)
+    lo, hi = wilson_ci(8, 10)
+    assert math.isclose(lo, 0.4902, abs_tol=1e-3)
+    assert math.isclose(hi, 0.9433, abs_tol=1e-3)
+
+    lo0, hi0 = wilson_ci(0, 20)
+    assert lo0 == 0.0 and 0.15 < hi0 < 0.18
+    lo1, hi1 = wilson_ci(20, 20)
+    assert hi1 == 1.0 and 0.82 < lo1 < 0.85
+
+
+def test_fisher_exact_two_sided() -> None:
+    p = fisher_exact_two_sided(1, 9, 11, 3)
+    assert math.isclose(p, 0.0027594561852200836, rel_tol=1e-6)
+    assert math.isclose(fisher_exact_two_sided(5, 5, 5, 5), 1.0, rel_tol=1e-9)
+    assert fisher_exact_two_sided(0, 0, 0, 0) == 1.0
+
+
+def test_summarize_separates_infra_errors_and_computes_efficiency() -> None:
+    records = [
+        {
+            "track": "agent",
+            "case_id": "c1",
+            "repeat": 0,
+            "status": "pass",
+            "passed": True,
+            "score": 1.0,
+            "checks_passed": 3,
+            "checks_total": 3,
+            "edit_apply_errors": 1,
+            "edit_apply_attempts": 4,
+            "telemetry": {
+                "ttft_s": 0.2,
+                "decode_tok_s": 50.0,
+                "prompt_tokens": 500,
+                "completion_tokens": 200,
+                "reasoning_tokens": 100,
+            },
+        },
+        {
+            "track": "agent",
+            "case_id": "c2",
+            "repeat": 0,
+            "status": "fail",
+            "passed": False,
+            "score": 0.5,
+            "checks_passed": 1,
+            "checks_total": 2,
+            "edit_apply_errors": 1,
+            "edit_apply_attempts": 1,
+            "telemetry": {
+                "ttft_s": 0.4,
+                "decode_tok_s": 40.0,
+                "prompt_tokens": 600,
+                "completion_tokens": 300,
+                "reasoning_tokens": 150,
+            },
+        },
+        {
+            "track": "agent",
+            "case_id": "c3",
+            "repeat": 0,
+            "status": "infra_error",
+            "passed": False,
+            "score": 0.0,
+            "telemetry": {},
+        },
+    ]
+    summary = summarize_records(records)
+    ov = summary["overall"]
+    assert ov["passed"] == 1
+    assert ov["total_scored"] == 2
+    assert ov["infra_errors"] == 1
+    assert math.isclose(ov["pass_rate"], 0.5)
+    assert math.isclose(ov["reasoning_token_ratio"], 0.5)
+    assert math.isclose(ov["edit_apply_error_rate"], 0.4)
+    assert math.isclose(ov["tokens_per_solved_task"], 500.0)
+    assert math.isclose(ov["tokens_per_passed_check"], 125.0)
+    assert math.isclose(ov["median_ttft_s"], 0.3)
+    assert math.isclose(ov["median_decode_tok_s"], 45.0)
+
+
+def test_compare_runs_warns_on_version_mismatch() -> None:
+    meta_a = {
+        "run_id": "a",
+        "model": "m1",
+        "suite_version": "0.1.0-dev",
+        "track_versions": {"agent": "1.0.0"},
+    }
+    meta_b = {
+        "run_id": "b",
+        "model": "m2",
+        "suite_version": "1.0.0",
+        "track_versions": {"agent": "1.1.0"},
+    }
+    rec_a = [{"track": "agent", "status": "pass", "passed": True, "score": 1.0, "telemetry": {}}] * 8 + [
+        {"track": "agent", "status": "fail", "passed": False, "score": 0.0, "telemetry": {}}
+    ] * 2
+    rec_b = [{"track": "agent", "status": "pass", "passed": True, "score": 1.0, "telemetry": {}}] * 2 + [
+        {"track": "agent", "status": "fail", "passed": False, "score": 0.0, "telemetry": {}}
+    ] * 8
+
+    comp = compare_runs(meta_a, rec_a, meta_b, rec_b)
+    assert len(comp["version_warnings"]) == 2
+    assert comp["overall"]["fisher_p_value"] < 0.05
+    md = format_comparison_markdown(comp)
+    assert "Version Warnings" in md
+    assert "overall" in md

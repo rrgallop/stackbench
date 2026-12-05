@@ -1,0 +1,124 @@
+from __future__ import annotations
+
+import csv
+import io
+import json
+from pathlib import Path
+
+from stackbench.cli import main as cli_main
+from stackbench.publish import build_publish_bundle, write_publish_bundle
+from stackbench.schema import find_leak_violations, redact_base_url, sanitize_text
+
+
+def _write_fake_run(run_dir: Path, run_id: str, model: str, passed_count: int) -> None:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    # Intentionally inject synthetic private values to confirm sanitizer strips them.
+    dirty_host = "box." + "ts" + ".net"
+    dirty_path = "/" + "Users" + "/alice/weights"
+    dirty_ip = "192." + "168.1.42"
+    meta = {
+        "run_id": run_id,
+        "model": model,
+        "suite_version": "0.1.0-dev",
+        "track_versions": {"agent": "1.0.0", "perf": "1.0.0"},
+        "hardware_profile": f"4x GB10 TP=4 ({dirty_host})",
+        "engine": "vllm",
+        "weights": dirty_path,
+        "quant": f"fp8@{dirty_ip}",
+    }
+    (run_dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+
+    rows = []
+    for i in range(4):
+        ok = i < passed_count
+        rows.append(
+            {
+                "track": "agent",
+                "case_id": f"case_{i}",
+                "repeat": 0,
+                "status": "pass" if ok else "fail",
+                "passed": ok,
+                "score": 1.0 if ok else 0.0,
+                "checks_passed": 1 if ok else 0,
+                "checks_total": 1,
+                "telemetry": {
+                    "ttft_s": 0.25,
+                    "decode_tok_s": 42.0,
+                    "completion_tokens": 120,
+                    "reasoning_tokens": 30,
+                },
+            }
+        )
+    rows.append(
+        {
+            "track": "perf",
+            "case_id": "prefill_8k",
+            "repeat": 0,
+            "status": "pass",
+            "passed": True,
+            "score": 1.0,
+            "telemetry": {"ttft_s": 0.5, "decode_tok_s": 80.0, "completion_tokens": 8},
+            "details": {
+                "kind": "prefill",
+                "target_tokens": 8192,
+                "actual_prompt_tokens": 8192,
+                "cold_ttft_s": 0.5,
+                "cold_prefill_tok_s": 16384.0,
+                "warm_ttft_s": 0.1,
+                "cache_speedup": 5.0,
+            },
+        }
+    )
+    (run_dir / "results.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+    )
+
+
+def test_sanitizer_strips_private_metadata() -> None:
+    dirty = (
+        "url=http://" + "192." + "168.1.9:8000/v1 "
+        "host=node." + "ts" + ".net "
+        "path=/" + "Users" + "/demo/model "
+        "tok=" + "sk" + "-1234567890abcdef1234"
+    )
+    cleaned = sanitize_text(dirty)
+    assert find_leak_violations(cleaned) == []
+    assert redact_base_url("http://localhost:8000/v1") == "localhost"
+    assert redact_base_url("http://" + "10." + "0.0.5:8000/v1") == "private-endpoint"
+
+
+def test_publish_bundle_and_cli(tmp_path: Path, capsys) -> None:
+    run_a = tmp_path / "run_a"
+    run_b = tmp_path / "run_b"
+    _write_fake_run(run_a, "run_a", "model-a", passed_count=4)
+    _write_fake_run(run_b, "run_b", "model-b", passed_count=2)
+
+    bundle = build_publish_bundle([run_a, run_b])
+    assert find_leak_violations(bundle["markdown"]) == []
+    assert find_leak_violations(bundle["csv"]) == []
+    assert find_leak_violations(bundle["charts_json"]) == []
+    assert "model-a" in bundle["markdown"]
+    assert len(bundle["charts"]["runs"]) == 2
+    assert bundle["charts"]["runs"][0]["perf"]["prefill"][0]["cache_speedup"] == 5.0
+
+    rows = list(csv.DictReader(io.StringIO(bundle["csv"])))
+    assert any(r["track"] == "overall" and r["model"] == "model-a" for r in rows)
+
+    pub_dir = tmp_path / "published"
+    paths = write_publish_bundle([run_a, run_b], pub_dir)
+    assert paths["markdown"].is_file()
+    assert paths["csv"].is_file()
+    assert paths["charts"].is_file()
+
+    assert cli_main(["list", "--json"]) == 0
+    list_out = json.loads(capsys.readouterr().out)
+    assert "perf" in list_out["tracks"]
+
+    assert cli_main(["compare", str(run_a), str(run_b), "--format", "json"]) == 0
+    cmp_out = json.loads(capsys.readouterr().out)
+    assert cmp_out["overall"]["a"]["passed"] == 4
+    assert cmp_out["overall"]["b"]["passed"] == 2
+
+    assert cli_main(["anchor", "check"]) == 0
+    anc_out = json.loads(capsys.readouterr().out)
+    assert "available" in anc_out

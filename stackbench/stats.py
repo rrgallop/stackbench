@@ -1,0 +1,278 @@
+from __future__ import annotations
+
+import json
+import math
+import statistics
+from pathlib import Path
+from typing import Any
+
+
+def wilson_ci(
+    successes: int,
+    total: int,
+    z: float = 1.959963984540054,
+) -> tuple[float, float]:
+    if total <= 0:
+        return (0.0, 0.0)
+    if successes < 0 or successes > total:
+        raise ValueError(f"successes ({successes}) must be in [0, {total}]")
+    p = successes / total
+    z2 = z * z
+    denom = 1.0 + z2 / total
+    center = (p + z2 / (2.0 * total)) / denom
+    half = (z * math.sqrt((p * (1.0 - p) + z2 / (4.0 * total)) / total)) / denom
+    return (max(0.0, center - half), min(1.0, center + half))
+
+
+def _hypergeom_pmf(k: int, row1: int, row2: int, col1: int) -> float:
+    n = row1 + row2
+    denom = math.comb(n, col1)
+    if denom == 0:
+        return 0.0
+    return (math.comb(row1, k) * math.comb(row2, col1 - k)) / denom
+
+
+def fisher_exact_two_sided(a: int, b: int, c: int, d: int) -> float:
+    """Exact two-sided Fisher test for 2x2 table [[a, b], [c, d]]."""
+    if min(a, b, c, d) < 0:
+        raise ValueError("Contingency table counts must be non-negative")
+    row1 = a + b
+    row2 = c + d
+    col1 = a + c
+    total = row1 + row2
+    if total == 0:
+        return 1.0
+
+    k_min = max(0, col1 - row2)
+    k_max = min(row1, col1)
+    p_obs = _hypergeom_pmf(a, row1, row2, col1)
+    cutoff = p_obs * (1.0 + 1e-12)
+    p_sum = 0.0
+    for k in range(k_min, k_max + 1):
+        pk = _hypergeom_pmf(k, row1, row2, col1)
+        if pk <= cutoff:
+            p_sum += pk
+    return min(1.0, p_sum)
+
+
+def load_run_dir(run_dir: Path | str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    root = Path(run_dir)
+    meta_path = root / "meta.json"
+    results_path = root / "results.jsonl"
+    meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
+    records: list[dict[str, Any]] = []
+    if results_path.is_file():
+        for line in results_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line:
+                records.append(json.loads(line))
+    return meta, records
+
+
+def _median_or_none(values: list[float]) -> float | None:
+    return statistics.median(values) if values else None
+
+
+def summarize_records(records: list[dict[str, Any]]) -> dict[str, Any]:
+    by_track: dict[str, list[dict[str, Any]]] = {}
+    for rec in records:
+        by_track.setdefault(str(rec.get("track", "unknown")), []).append(rec)
+
+    track_summaries = {
+        track: _summarize_group(items) for track, items in sorted(by_track.items())
+    }
+    quality_records = [r for r in records if r.get("track") != "perf"]
+    overall = _summarize_group(quality_records if quality_records else records)
+    return {
+        "overall": overall,
+        "tracks": track_summaries,
+        "total_records": len(records),
+    }
+
+
+def _summarize_group(records: list[dict[str, Any]]) -> dict[str, Any]:
+    scored = [r for r in records if r.get("status") in {"pass", "fail"}]
+    infra_errors = sum(1 for r in records if r.get("status") == "infra_error")
+    skipped = sum(1 for r in records if r.get("status") == "skipped")
+    passed = sum(1 for r in scored if r.get("passed"))
+    total_scored = len(scored)
+    pass_rate = (passed / total_scored) if total_scored else 0.0
+    ci_low, ci_high = wilson_ci(passed, total_scored)
+
+    mean_score = (
+        sum(float(r.get("score", 0.0)) for r in scored) / total_scored
+        if total_scored
+        else 0.0
+    )
+    checks_passed = sum(int(r.get("checks_passed", 0)) for r in scored)
+    checks_total = sum(int(r.get("checks_total", 0)) for r in scored)
+    edit_errors = sum(int(r.get("edit_apply_errors", 0)) for r in scored)
+    edit_attempts = sum(int(r.get("edit_apply_attempts", 0)) for r in scored)
+    edit_apply_error_rate = (edit_errors / edit_attempts) if edit_attempts > 0 else 0.0
+
+    ttfts: list[float] = []
+    decode_rates: list[float] = []
+    total_completion = 0
+    total_reasoning = 0
+    total_prompt = 0
+    markup_leaks = 0
+    malformed_tool_args = 0
+
+    for rec in scored:
+        tel = rec.get("telemetry") or {}
+        if isinstance(tel.get("ttft_s"), (int, float)):
+            ttfts.append(float(tel["ttft_s"]))
+        if isinstance(tel.get("decode_tok_s"), (int, float)):
+            decode_rates.append(float(tel["decode_tok_s"]))
+        total_completion += int(tel.get("completion_tokens", 0) or 0)
+        total_reasoning += int(tel.get("reasoning_tokens", 0) or 0)
+        total_prompt += int(tel.get("prompt_tokens", 0) or 0)
+        leaks = tel.get("markup_leaks")
+        if isinstance(leaks, list):
+            markup_leaks += len(leaks)
+        elif isinstance(leaks, int):
+            markup_leaks += leaks
+        malformed_tool_args += int(tel.get("malformed_tool_args", 0) or 0)
+
+    reasoning_token_ratio = (
+        (total_reasoning / total_completion) if total_completion > 0 else 0.0
+    )
+    tokens_per_solved_task = (total_completion / passed) if passed > 0 else None
+    tokens_per_passed_check = (
+        (total_completion / checks_passed) if checks_passed > 0 else None
+    )
+
+    return {
+        "passed": passed,
+        "failed": total_scored - passed,
+        "total_scored": total_scored,
+        "infra_errors": infra_errors,
+        "skipped": skipped,
+        "pass_rate": pass_rate,
+        "wilson_ci_95": [ci_low, ci_high],
+        "mean_score": mean_score,
+        "checks_passed": checks_passed,
+        "checks_total": checks_total,
+        "median_ttft_s": _median_or_none(ttfts),
+        "median_decode_tok_s": _median_or_none(decode_rates),
+        "total_prompt_tokens": total_prompt,
+        "total_completion_tokens": total_completion,
+        "total_reasoning_tokens": total_reasoning,
+        "reasoning_token_ratio": reasoning_token_ratio,
+        "edit_apply_error_rate": edit_apply_error_rate,
+        "tokens_per_solved_task": tokens_per_solved_task,
+        "tokens_per_passed_check": tokens_per_passed_check,
+        "markup_leaks": markup_leaks,
+        "malformed_tool_args": malformed_tool_args,
+    }
+
+
+def compare_runs(
+    meta_a: dict[str, Any],
+    records_a: list[dict[str, Any]],
+    meta_b: dict[str, Any],
+    records_b: list[dict[str, Any]],
+) -> dict[str, Any]:
+    warnings: list[str] = []
+    ver_a = meta_a.get("suite_version")
+    ver_b = meta_b.get("suite_version")
+    if ver_a != ver_b:
+        warnings.append(f"suite_version mismatch: run A={ver_a!r} vs run B={ver_b!r}")
+
+    tv_a = meta_a.get("track_versions") or {}
+    tv_b = meta_b.get("track_versions") or {}
+    sum_a = summarize_records(records_a)
+    sum_b = summarize_records(records_b)
+
+    all_tracks = sorted(set(sum_a["tracks"]) | set(sum_b["tracks"]))
+    track_comparisons: dict[str, Any] = {}
+    for track in all_tracks:
+        if tv_a.get(track) != tv_b.get(track):
+            warnings.append(
+                f"track {track!r} version mismatch: run A={tv_a.get(track)!r} vs run B={tv_b.get(track)!r}"
+            )
+        ga = sum_a["tracks"].get(track) or _summarize_group([])
+        gb = sum_b["tracks"].get(track) or _summarize_group([])
+        track_comparisons[track] = _compare_groups(ga, gb)
+
+    return {
+        "run_a": {
+            "run_id": meta_a.get("run_id", "run_a"),
+            "model": meta_a.get("model", "unknown"),
+            "suite_version": ver_a,
+        },
+        "run_b": {
+            "run_id": meta_b.get("run_id", "run_b"),
+            "model": meta_b.get("model", "unknown"),
+            "suite_version": ver_b,
+        },
+        "version_warnings": warnings,
+        "overall": _compare_groups(sum_a["overall"], sum_b["overall"]),
+        "tracks": track_comparisons,
+    }
+
+
+def _compare_groups(ga: dict[str, Any], gb: dict[str, Any]) -> dict[str, Any]:
+    p_val = fisher_exact_two_sided(
+        int(ga["passed"]),
+        int(ga["failed"]),
+        int(gb["passed"]),
+        int(gb["failed"]),
+    )
+    return {
+        "a": ga,
+        "b": gb,
+        "pass_rate_delta": gb["pass_rate"] - ga["pass_rate"],
+        "fisher_p_value": p_val,
+    }
+
+
+def format_comparison_markdown(comp: dict[str, Any]) -> str:
+    lines: list[str] = []
+    a_label = f"{comp['run_a']['model']} ({comp['run_a']['run_id']})"
+    b_label = f"{comp['run_b']['model']} ({comp['run_b']['run_id']})"
+    lines.append(f"# Comparison: {a_label} vs {b_label}")
+    lines.append("")
+    if comp["version_warnings"]:
+        lines.append("## Version Warnings")
+        for warn in comp["version_warnings"]:
+            lines.append(f"- {warn}")
+        lines.append("")
+
+    lines.append(
+        "| Track | A Pass (95% CI) | B Pass (95% CI) | Delta | Fisher p | A tok/s | B tok/s | A Reason % | B Reason % |"
+    )
+    lines.append("|---|---|---|---|---|---|---|---|---|")
+
+    rows = [("overall", comp["overall"])] + list(comp["tracks"].items())
+    for name, row in rows:
+        ga = row["a"]
+        gb = row["b"]
+        a_str = _fmt_rate_ci(ga)
+        b_str = _fmt_rate_ci(gb)
+        delta_pp = row["pass_rate_delta"] * 100.0
+        delta_str = f"{delta_pp:+.1f} pp"
+        p_str = f"{row['fisher_p_value']:.4f}"
+        a_tps = _fmt_opt_float(ga.get("median_decode_tok_s"))
+        b_tps = _fmt_opt_float(gb.get("median_decode_tok_s"))
+        a_rr = f"{ga.get('reasoning_token_ratio', 0.0) * 100.0:.1f}%"
+        b_rr = f"{gb.get('reasoning_token_ratio', 0.0) * 100.0:.1f}%"
+        lines.append(
+            f"| {name} | {a_str} | {b_str} | {delta_str} | {p_str} | {a_tps} | {b_tps} | {a_rr} | {b_rr} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _fmt_rate_ci(g: dict[str, Any]) -> str:
+    total = g.get("total_scored", 0)
+    if total == 0:
+        return "n/a"
+    rate = g["pass_rate"] * 100.0
+    lo, hi = g["wilson_ci_95"]
+    return f"{rate:.1f}% ({g['passed']}/{total}, [{lo * 100.0:.1f}%, {hi * 100.0:.1f}%])"
+
+
+def _fmt_opt_float(val: Any) -> str:
+    if isinstance(val, (int, float)):
+        return f"{val:.1f}"
+    return "n/a"

@@ -1,0 +1,108 @@
+from __future__ import annotations
+
+import json
+import threading
+import time
+from typing import Any
+
+import httpx
+
+from stackbench.client import OpenAICompatClient
+from stackbench.packs import RunContext
+from stackbench.tracks.perf import (
+    DecodeConcurrencyCase,
+    PrefillCurveCase,
+    build_perf_cases,
+    generate_nonrepeating_prefix,
+)
+
+
+def _sse_response(content: str, prompt_tokens: int, completion_tokens: int) -> httpx.Response:
+    chunks = [
+        {"choices": [{"delta": {"content": content[:5]}, "finish_reason": None}]},
+        {"choices": [{"delta": {"content": content[5:]}, "finish_reason": "stop"}]},
+        {
+            "choices": [],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+            },
+        },
+    ]
+    body = "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
+    return httpx.Response(200, content=body.encode("utf-8"), headers={"content-type": "text/event-stream"})
+
+
+def test_nonrepeating_prefix_is_deterministic_and_unique_lines() -> None:
+    p1 = generate_nonrepeating_prefix(512, seed=42, nonce="abc")
+    p2 = generate_nonrepeating_prefix(512, seed=42, nonce="abc")
+    assert p1 == p2
+    lines = p1.strip().splitlines()
+    assert len(lines) == len(set(lines))
+    assert len(p1) >= 512 * 4
+
+
+def test_prefill_curve_case_cold_and_warm() -> None:
+    seen: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        seen.append(payload)
+        time.sleep(0.01 if len(seen) == 1 else 0.002)
+        return _sse_response("OK", prompt_tokens=1024, completion_tokens=2)
+
+    client = OpenAICompatClient(
+        base_url="http://localhost:8000/v1",
+        model="m",
+        transport=httpx.MockTransport(handler),
+    )
+    case = PrefillCurveCase(target_tokens=1024)
+    res = case.run(client, RunContext(repeat=0, seed=None))
+
+    assert res.status == "pass"
+    assert res.details["actual_prompt_tokens"] == 1024
+    assert res.details["cold_ttft_s"] > 0
+    assert res.details["warm_ttft_s"] > 0
+    assert res.details["cache_speedup"] is not None
+    assert len(seen) == 2
+    assert seen[0]["temperature"] == 0.0
+    assert seen[0]["max_tokens"] == 16
+    # Same long prefix, different final instruction.
+    cold_txt = seen[0]["messages"][1]["content"]
+    warm_txt = seen[1]["messages"][1]["content"]
+    assert cold_txt.splitlines()[:-1] == warm_txt.splitlines()[:-1]
+    assert cold_txt.splitlines()[-1] != warm_txt.splitlines()[-1]
+
+
+def test_decode_concurrency_case() -> None:
+    lock = threading.Lock()
+    seen_payloads: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        with lock:
+            seen_payloads.append(payload)
+        time.sleep(0.005)
+        return _sse_response("A" * 400, prompt_tokens=64, completion_tokens=100)
+
+    client = OpenAICompatClient(
+        base_url="http://localhost:8000/v1",
+        model="m",
+        transport=httpx.MockTransport(handler),
+    )
+    case = DecodeConcurrencyCase(prompt_kind="code", concurrency=4, max_tokens=400)
+    res = case.run(client, RunContext(repeat=0, seed=None))
+
+    assert res.status == "pass"
+    assert len(seen_payloads) == 4
+    assert all(p["temperature"] == 0.0 and p["max_tokens"] == 400 for p in seen_payloads)
+    assert res.details["concurrency"] == 4
+    assert res.details["aggregate_tok_s"] > 0
+    assert res.telemetry["completion_tokens"] == 400
+
+
+def test_build_perf_cases_profiles() -> None:
+    fast = build_perf_cases(profile="fast")
+    full = build_perf_cases(profile="full")
+    assert len(fast) == 3 + 2 * 2
+    assert len(full) == 6 + 2 * 4

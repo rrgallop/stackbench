@@ -1,0 +1,245 @@
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import subprocess
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+
+from stackbench import SUITE_VERSION
+from stackbench.client import OpenAICompatClient
+from stackbench.publish import write_publish_bundle
+from stackbench.runner import default_run_id, run_benchmark
+from stackbench.schema import RunMetadata
+from stackbench.stats import compare_runs, format_comparison_markdown, load_run_dir
+from stackbench.tracks import build_registry
+
+
+def _parse_int_csv(raw: str | None) -> list[int] | None:
+    if not raw:
+        return None
+    return [int(part.strip()) for part in raw.split(",") if part.strip()]
+
+
+def _cmd_list(args: argparse.Namespace) -> int:
+    reg = build_registry(profile=args.profile, pack_dirs=args.pack_dir)
+    cases = reg.cases_for(tracks=args.track)
+    if args.json:
+        payload = {
+            "suite_version": SUITE_VERSION,
+            "tracks": reg.track_names(),
+            "cases": [
+                {
+                    "track": c.track,
+                    "case_id": c.case_id,
+                    "description": c.description,
+                }
+                for c in cases
+            ],
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    print(f"stackbench {SUITE_VERSION}")
+    for case in cases:
+        print(f"  {case.track}/{case.case_id}: {case.description}")
+    return 0
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    reg = build_registry(
+        profile=args.profile,
+        pack_dirs=args.pack_dir,
+        perf_contexts=_parse_int_csv(args.perf_contexts),
+        perf_concurrencies=_parse_int_csv(args.perf_concurrencies),
+    )
+
+    client = OpenAICompatClient(
+        base_url=args.base_url,
+        model=args.model,
+        api_key=args.api_key,
+        timeout_s=args.timeout_s,
+    )
+
+    if args.resume:
+        out_dir = Path(args.resume)
+        run_id = out_dir.name
+    else:
+        run_id = args.run_id or default_run_id(args.model, args.profile)
+        out_dir = Path(args.out_dir) / run_id
+
+    meta = RunMetadata(
+        run_id=run_id,
+        model=args.model,
+        profile=args.profile,
+        hardware_profile=args.hardware_profile,
+        engine=args.engine,
+        engine_version=args.engine_version,
+        weights=args.weights,
+        quant=args.quant,
+        kv_quant=args.kv_quant,
+        spec_decode=args.spec_decode,
+        reasoning_effort=args.reasoning_effort,
+        tp=args.tp,
+        context_window=args.context_window,
+    )
+
+    report = run_benchmark(
+        client=client,
+        registry=reg,
+        out_dir=out_dir,
+        metadata=meta,
+        tracks=args.track,
+        case_ids=args.cases,
+        profile=args.profile,
+        repeats=args.repeats,
+        temperature=args.temperature,
+        workers=args.workers,
+        resume=bool(args.resume),
+        retry_infra=not args.no_retry_infra,
+    )
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+def _cmd_compare(args: argparse.Namespace) -> int:
+    meta_a, rec_a = load_run_dir(args.run_a)
+    meta_b, rec_b = load_run_dir(args.run_b)
+    comp = compare_runs(meta_a, rec_a, meta_b, rec_b)
+    if args.format == "json":
+        print(json.dumps(comp, indent=2))
+    else:
+        print(format_comparison_markdown(comp), end="")
+    return 0
+
+
+def _cmd_publish(args: argparse.Namespace) -> int:
+    paths = write_publish_bundle(args.run_dirs, args.out_dir)
+    print(json.dumps({k: str(v) for k, v in paths.items()}, indent=2))
+    return 0
+
+
+def _cmd_validate(args: argparse.Namespace) -> int:
+    repo_root = Path(__file__).resolve().parent.parent
+    tests_dir = repo_root / "tests"
+    if not tests_dir.is_dir():
+        print("tests directory not found; run from source checkout.", file=sys.stderr)
+        return 1
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", str(tests_dir)],
+        cwd=str(repo_root),
+        check=False,
+    )
+    if proc.returncode != 0:
+        return proc.returncode
+
+    if args.pack_dir:
+        reg = build_registry(pack_dirs=args.pack_dir)
+        for pack in reg.packs:
+            for validator in pack.validators:
+                ok, msgs = validator()
+                if not ok:
+                    for m in msgs:
+                        print(f"[pack:{pack.name}] {m}", file=sys.stderr)
+                    return 1
+            for suite in pack.suites:
+                ok, msgs = suite.validate()
+                if not ok:
+                    for m in msgs:
+                        print(f"[suite:{suite.track}] {m}", file=sys.stderr)
+                    return 1
+    return 0
+
+
+def _cmd_anchor_check(_args: argparse.Namespace) -> int:
+    tools = {
+        "python3": shutil.which("python3"),
+        "node": shutil.which("node"),
+        "go": shutil.which("go"),
+        "cargo": shutil.which("cargo"),
+        "javac": shutil.which("javac"),
+        "g++": shutil.which("g++") or shutil.which("clang++"),
+        "docker": shutil.which("docker"),
+    }
+    report = {
+        "available": {k: bool(v) for k, v in tools.items()},
+        "polyglot_ready": all(
+            tools[k] is not None for k in ("python3", "node", "go", "cargo", "javac", "g++")
+        ),
+        "swebench_ready": tools["docker"] is not None,
+    }
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="stackbench", description="StackBench evaluation harness")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_list = sub.add_parser("list", help="List available tracks and cases")
+    p_list.add_argument("--profile", choices=["fast", "full", "ab"], default="fast")
+    p_list.add_argument("--track", action="append", help="Filter by track name")
+    p_list.add_argument("--pack-dir", action="append", help="Load external task pack directory")
+    p_list.add_argument("--json", action="store_true", help="Output JSON")
+    p_list.set_defaults(func=_cmd_list)
+
+    p_run = sub.add_parser("run", help="Run benchmark tracks")
+    p_run.add_argument("--profile", choices=["fast", "full", "ab"], default="fast")
+    p_run.add_argument("--track", action="append", help="Track(s) to execute")
+    p_run.add_argument("--cases", action="append", help="Specific case ID(s) to execute")
+    p_run.add_argument("--repeats", type=int, default=None, help="Override repeat count")
+    p_run.add_argument("--out-dir", default="results", help="Parent directory for run outputs")
+    p_run.add_argument("--run-id", default=None, help="Explicit run identifier")
+    p_run.add_argument("--resume", default=None, help="Resume an existing run directory")
+    p_run.add_argument("--no-retry-infra", action="store_true", help="Skip prior infra_error jobs on resume")
+    p_run.add_argument("--base-url", default=None, help="OpenAI-compatible base URL")
+    p_run.add_argument("--api-key", default=None, help="API key (or BENCH_API_KEY / OPENAI_API_KEY)")
+    p_run.add_argument("--model", default="local-model", help="Target model ID")
+    p_run.add_argument("--temperature", type=float, default=None, help="Optional sampling temperature for quality tracks")
+    p_run.add_argument("--timeout-s", type=float, default=600.0, help="Per-request read timeout")
+    p_run.add_argument("--workers", type=int, default=4, help="Concurrent worker count for non-perf jobs")
+    p_run.add_argument("--pack-dir", action="append", help="Load external task pack directory")
+    p_run.add_argument("--perf-contexts", default=None, help="Comma-separated prefill context lengths")
+    p_run.add_argument("--perf-concurrencies", default=None, help="Comma-separated decode concurrency levels")
+    p_run.add_argument("--hardware-profile", default="unspecified")
+    p_run.add_argument("--engine", default="unspecified")
+    p_run.add_argument("--engine-version", default="unspecified")
+    p_run.add_argument("--weights", default="unspecified")
+    p_run.add_argument("--quant", default="unspecified")
+    p_run.add_argument("--kv-quant", default="unspecified")
+    p_run.add_argument("--spec-decode", default="none")
+    p_run.add_argument("--reasoning-effort", default="default")
+    p_run.add_argument("--tp", type=int, default=1)
+    p_run.add_argument("--context-window", type=int, default=0)
+    p_run.set_defaults(func=_cmd_run)
+
+    p_val = sub.add_parser("validate", help="Run zero-token harness validation")
+    p_val.add_argument("--pack-dir", action="append", help="Validate external task packs too")
+    p_val.set_defaults(func=_cmd_validate)
+
+    p_cmp = sub.add_parser("compare", help="Compare two run directories")
+    p_cmp.add_argument("run_a")
+    p_cmp.add_argument("run_b")
+    p_cmp.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    p_cmp.set_defaults(func=_cmd_compare)
+
+    p_pub = sub.add_parser("publish", help="Export sanitized Markdown, CSV, and chart JSON")
+    p_pub.add_argument("run_dirs", nargs="+")
+    p_pub.add_argument("--out-dir", required=True)
+    p_pub.set_defaults(func=_cmd_publish)
+
+    p_anc = sub.add_parser("anchor", help="Optional public coding anchor utilities")
+    anc_sub = p_anc.add_subparsers(dest="anchor_cmd", required=True)
+    p_anc_chk = anc_sub.add_parser("check", help="Check local toolchains for anchor benchmarks")
+    p_anc_chk.set_defaults(func=_cmd_anchor_check)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))

@@ -1,0 +1,211 @@
+from __future__ import annotations
+
+import csv
+import io
+import json
+from pathlib import Path
+from typing import Any
+
+from stackbench.schema import find_leak_violations, sanitize_obj
+from stackbench.stats import load_run_dir, summarize_records
+
+
+def _extract_perf_series(records: list[dict[str, Any]]) -> dict[str, Any]:
+    prefill: list[dict[str, Any]] = []
+    decode: list[dict[str, Any]] = []
+    for rec in records:
+        if rec.get("track") != "perf" or rec.get("status") != "pass":
+            continue
+        details = rec.get("details") or {}
+        kind = details.get("kind")
+        if kind == "prefill":
+            prefill.append(
+                {
+                    "case_id": rec.get("case_id"),
+                    "target_tokens": details.get("target_tokens"),
+                    "actual_prompt_tokens": details.get("actual_prompt_tokens"),
+                    "cold_ttft_s": details.get("cold_ttft_s"),
+                    "cold_prefill_tok_s": details.get("cold_prefill_tok_s"),
+                    "warm_ttft_s": details.get("warm_ttft_s"),
+                    "cache_speedup": details.get("cache_speedup"),
+                }
+            )
+        elif kind == "decode":
+            decode.append(
+                {
+                    "case_id": rec.get("case_id"),
+                    "prompt_kind": details.get("prompt_kind"),
+                    "concurrency": details.get("concurrency"),
+                    "per_stream_median_tok_s": details.get("per_stream_median_tok_s"),
+                    "aggregate_tok_s": details.get("aggregate_tok_s"),
+                    "median_ttft_s": details.get("median_ttft_s"),
+                }
+            )
+    prefill.sort(key=lambda r: int(r.get("target_tokens") or 0))
+    decode.sort(key=lambda r: (str(r.get("prompt_kind") or ""), int(r.get("concurrency") or 0)))
+    return {"prefill": prefill, "decode": decode}
+
+
+def build_publish_bundle(run_dirs: list[Path | str]) -> dict[str, Any]:
+    entries: list[dict[str, Any]] = []
+    for rdir in run_dirs:
+        meta, records = load_run_dir(rdir)
+        sanitized_meta = sanitize_obj(meta)
+        summary = summarize_records(records)
+        perf_series = _extract_perf_series(records)
+        entries.append(
+            {
+                "meta": sanitized_meta,
+                "summary": summary,
+                "perf": perf_series,
+            }
+        )
+
+    markdown = _render_markdown(entries)
+    csv_text = _render_csv(entries)
+    charts = _render_charts(entries)
+    charts_json = json.dumps(sanitize_obj(charts), indent=2, sort_keys=True) + "\n"
+
+    for label, text in (("summary.md", markdown), ("summary.csv", csv_text), ("charts.json", charts_json)):
+        violations = find_leak_violations(text)
+        if violations:
+            raise ValueError(f"Sanitization guard blocked {label}: {violations}")
+
+    return {
+        "markdown": markdown,
+        "csv": csv_text,
+        "charts_json": charts_json,
+        "charts": charts,
+    }
+
+
+def write_publish_bundle(run_dirs: list[Path | str], out_dir: Path | str) -> dict[str, Path]:
+    bundle = build_publish_bundle(run_dirs)
+    target = Path(out_dir)
+    target.mkdir(parents=True, exist_ok=True)
+
+    md_path = target / "summary.md"
+    csv_path = target / "summary.csv"
+    charts_path = target / "charts.json"
+
+    md_path.write_text(bundle["markdown"], encoding="utf-8")
+    csv_path.write_text(bundle["csv"], encoding="utf-8")
+    charts_path.write_text(bundle["charts_json"], encoding="utf-8")
+    return {"markdown": md_path, "csv": csv_path, "charts": charts_path}
+
+
+def _render_markdown(entries: list[dict[str, Any]]) -> str:
+    lines: list[str] = [
+        "# StackBench Results",
+        "",
+        "| Model | Hardware | Engine / Quant | Suite | Pass Rate (95% CI) | Median TTFT (s) | Decode tok/s | Reason % | Infra Err |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    for entry in entries:
+        meta = entry["meta"]
+        ov = entry["summary"]["overall"]
+        ci_lo, ci_hi = ov["wilson_ci_95"]
+        pass_str = (
+            f"{ov['pass_rate'] * 100.0:.1f}% [{ci_lo * 100.0:.1f}%, {ci_hi * 100.0:.1f}%]"
+            if ov["total_scored"] > 0
+            else "n/a"
+        )
+        ttft_str = f"{ov['median_ttft_s']:.2f}" if isinstance(ov.get("median_ttft_s"), (int, float)) else "n/a"
+        tps_str = f"{ov['median_decode_tok_s']:.1f}" if isinstance(ov.get("median_decode_tok_s"), (int, float)) else "n/a"
+        rr_str = f"{ov['reasoning_token_ratio'] * 100.0:.1f}%"
+        eng_quant = f"{meta.get('engine', 'n/a')} / {meta.get('quant', 'n/a')}"
+        lines.append(
+            f"| {meta.get('model', 'unknown')} | {meta.get('hardware_profile', 'n/a')} | {eng_quant} "
+            f"| {meta.get('suite_version', 'n/a')} | {pass_str} | {ttft_str} | {tps_str} | {rr_str} | {ov['infra_errors']} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _render_csv(entries: list[dict[str, Any]]) -> str:
+    buf = io.StringIO()
+    fieldnames = [
+        "run_id",
+        "model",
+        "suite_version",
+        "hardware_profile",
+        "engine",
+        "engine_version",
+        "weights",
+        "quant",
+        "kv_quant",
+        "spec_decode",
+        "reasoning_effort",
+        "tp",
+        "context_window",
+        "track",
+        "passed",
+        "total_scored",
+        "infra_errors",
+        "pass_rate",
+        "ci_low",
+        "ci_high",
+        "median_ttft_s",
+        "median_decode_tok_s",
+        "reasoning_token_ratio",
+        "edit_apply_error_rate",
+        "tokens_per_solved_task",
+    ]
+    writer = csv.DictWriter(buf, fieldnames=fieldnames)
+    writer.writeheader()
+    for entry in entries:
+        meta = entry["meta"]
+        summary = entry["summary"]
+        groups = [("overall", summary["overall"])] + list(summary["tracks"].items())
+        for track_name, group in groups:
+            ci_lo, ci_hi = group["wilson_ci_95"]
+            writer.writerow(
+                {
+                    "run_id": meta.get("run_id", ""),
+                    "model": meta.get("model", ""),
+                    "suite_version": meta.get("suite_version", ""),
+                    "hardware_profile": meta.get("hardware_profile", ""),
+                    "engine": meta.get("engine", ""),
+                    "engine_version": meta.get("engine_version", ""),
+                    "weights": meta.get("weights", ""),
+                    "quant": meta.get("quant", ""),
+                    "kv_quant": meta.get("kv_quant", ""),
+                    "spec_decode": meta.get("spec_decode", ""),
+                    "reasoning_effort": meta.get("reasoning_effort", ""),
+                    "tp": meta.get("tp", ""),
+                    "context_window": meta.get("context_window", ""),
+                    "track": track_name,
+                    "passed": group["passed"],
+                    "total_scored": group["total_scored"],
+                    "infra_errors": group["infra_errors"],
+                    "pass_rate": round(group["pass_rate"], 6),
+                    "ci_low": round(ci_lo, 6),
+                    "ci_high": round(ci_hi, 6),
+                    "median_ttft_s": group["median_ttft_s"],
+                    "median_decode_tok_s": group["median_decode_tok_s"],
+                    "reasoning_token_ratio": round(group["reasoning_token_ratio"], 6),
+                    "edit_apply_error_rate": round(group["edit_apply_error_rate"], 6),
+                    "tokens_per_solved_task": group["tokens_per_solved_task"],
+                }
+            )
+    return buf.getvalue()
+
+
+def _render_charts(entries: list[dict[str, Any]]) -> dict[str, Any]:
+    runs_out: list[dict[str, Any]] = []
+    for entry in entries:
+        meta = entry["meta"]
+        summary = entry["summary"]
+        runs_out.append(
+            {
+                "run_id": meta.get("run_id"),
+                "model": meta.get("model"),
+                "hardware_profile": meta.get("hardware_profile"),
+                "engine": meta.get("engine"),
+                "quant": meta.get("quant"),
+                "suite_version": meta.get("suite_version"),
+                "overall": summary["overall"],
+                "tracks": summary["tracks"],
+                "perf": entry["perf"],
+            }
+        )
+    return {"schema_version": "stackbench-charts/v1", "runs": runs_out}
