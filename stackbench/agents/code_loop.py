@@ -295,9 +295,10 @@ def run_code_loop(
     system_prompt: str,
     user_prompt: str,
     max_steps: int = 40,
-    wall_timeout_s: float = 900.0,
+    wall_timeout_s: float = 1800.0,
     temperature: float | None = None,
     seed: int | None = None,
+    extra_body: dict[str, Any] | None = None,
 ) -> CodeLoopResult:
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": system_prompt},
@@ -319,7 +320,7 @@ def run_code_loop(
     stop_reason = "completed"
 
     while True:
-        if time.perf_counter() - t0 >= wall_timeout_s:
+        if wall_timeout_s > 0 and time.perf_counter() - t0 >= wall_timeout_s:
             stop_reason = "wall_timeout"
             break
         if steps >= max_steps:
@@ -333,6 +334,7 @@ def run_code_loop(
                 tools=CODE_TOOLS,
                 temperature=temperature,
                 seed=seed,
+                extra_body=extra_body,
             )
         except InfraError as exc:
             return CodeLoopResult(

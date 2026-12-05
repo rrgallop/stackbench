@@ -98,6 +98,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
         context_window=args.context_window,
     )
 
+    extra: dict[str, object] = {}
+    if args.wall_timeout_s is not None:
+        extra["wall_timeout_s"] = args.wall_timeout_s
+    if args.max_steps is not None:
+        extra["max_steps"] = args.max_steps
+    if args.reasoning_effort and args.reasoning_effort != "default":
+        extra["extra_body"] = {"reasoning_effort": args.reasoning_effort}
+
     report = run_benchmark(
         client=client,
         registry=reg,
@@ -111,6 +119,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         workers=args.workers,
         resume=bool(args.resume),
         retry_infra=not args.no_retry_infra,
+        extra=extra,
     )
     print(json.dumps(report, indent=2))
     return 0
@@ -201,6 +210,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--model", default="local-model", help="Target model ID")
     p_run.add_argument("--temperature", type=float, default=None, help="Optional sampling temperature for quality tracks")
     p_run.add_argument("--timeout-s", type=float, default=600.0, help="Per-request read timeout")
+    p_run.add_argument("--wall-timeout-s", type=float, default=None, help="Per-milestone wall-clock budget in seconds (0 = unlimited)")
+    p_run.add_argument("--max-steps", type=int, default=None, help="Max agent loop steps per coding milestone")
     p_run.add_argument("--workers", type=int, default=4, help="Concurrent worker count for non-perf jobs")
     p_run.add_argument("--pack-dir", action="append", help="Load external task pack directory")
     p_run.add_argument("--perf-contexts", default=None, help="Comma-separated prefill context lengths")

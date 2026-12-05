@@ -192,7 +192,7 @@ def _prepare_workspace(dest: Path, seed_checkpoint: Path | None) -> None:
 class ResoIsolatedMilestoneCase:
     milestone: int
     max_steps: int = 40
-    wall_timeout_s: float = 900.0
+    wall_timeout_s: float = 1800.0
     n_properties: int = 3000
     track: str = "reso_pipeline"
     case_id: str = ""
@@ -225,6 +225,7 @@ class ResoIsolatedMilestoneCase:
                 wall_timeout_s=float(ctx.extra.get("wall_timeout_s", self.wall_timeout_s)),
                 temperature=ctx.temperature,
                 seed=ctx.seed,
+                extra_body=ctx.extra.get("extra_body"),
             )
 
             if loop_res.stop_reason == "infra_error":
@@ -295,7 +296,7 @@ class ResoIsolatedMilestoneCase:
 @dataclass
 class ResoContinuousCase:
     max_steps_per_milestone: int = 40
-    wall_timeout_per_milestone_s: float = 900.0
+    wall_timeout_per_milestone_s: float = 1800.0
     n_properties: int = 3000
     track: str = "reso_pipeline"
     case_id: str = "continuous_m1_to_m6"
@@ -336,6 +337,7 @@ class ResoContinuousCase:
                     ),
                     temperature=ctx.temperature,
                     seed=ctx.seed,
+                    extra_body=ctx.extra.get("extra_body"),
                 )
                 total_steps += loop_res.steps
                 total_edit_attempts += loop_res.edit_apply_attempts
