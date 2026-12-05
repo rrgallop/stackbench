@@ -1,0 +1,214 @@
+from __future__ import annotations
+
+import json
+import statistics
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+from stackbench.client import InfraError, OpenAICompatClient
+
+
+@dataclass
+class RecordedToolCall:
+    turn: int
+    name: str
+    arguments: dict[str, Any]
+    result: dict[str, Any]
+    malformed: bool = False
+
+
+@dataclass
+class TurnRecord:
+    turn: int
+    user_prompt: str
+    assistant_text: str
+    tool_calls: list[RecordedToolCall] = field(default_factory=list)
+
+
+@dataclass
+class ChatTranscript:
+    turns: list[TurnRecord] = field(default_factory=list)
+    tool_calls: list[RecordedToolCall] = field(default_factory=list)
+    markup_leaks: list[str] = field(default_factory=list)
+    undeclared_tools: list[str] = field(default_factory=list)
+    malformed_tool_args: int = 0
+    stop_reason: str = "completed"
+    steps: int = 0
+    telemetry: dict[str, Any] = field(default_factory=dict)
+    infra_error: str | None = None
+
+    @property
+    def final_text(self) -> str:
+        return self.turns[-1].assistant_text if self.turns else ""
+
+    def calls_by_turn(self, turn: int) -> list[RecordedToolCall]:
+        return [c for c in self.tool_calls if c.turn == turn]
+
+    def call_names(self, turn: int | None = None) -> list[str]:
+        if turn is None:
+            return [c.name for c in self.tool_calls]
+        return [c.name for c in self.tool_calls if c.turn == turn]
+
+
+ToolExecutor = Callable[[str, dict[str, Any]], dict[str, Any]]
+
+
+def run_chat_loop(
+    *,
+    client: OpenAICompatClient,
+    system_prompt: str,
+    user_turns: list[str],
+    initial_messages: list[dict[str, Any]] | None = None,
+    tools: list[dict[str, Any]] | None = None,
+    tool_executor: ToolExecutor | None = None,
+    max_steps_per_turn: int = 12,
+    wall_timeout_s: float = 300.0,
+    temperature: float | None = None,
+    seed: int | None = None,
+) -> ChatTranscript:
+    messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+    if initial_messages:
+        messages.extend(initial_messages)
+
+    transcript = ChatTranscript()
+    t0 = time.perf_counter()
+    ttfts: list[float] = []
+    decode_rates: list[float] = []
+    prompt_tokens = 0
+    completion_tokens = 0
+    reasoning_tokens = 0
+    visible_tokens = 0
+
+    for turn_idx, user_text in enumerate(user_turns, start=1):
+        messages.append({"role": "user", "content": user_text})
+        turn_rec = TurnRecord(turn=turn_idx, user_prompt=user_text, assistant_text="")
+        turn_steps = 0
+
+        while True:
+            if time.perf_counter() - t0 >= wall_timeout_s:
+                transcript.stop_reason = "wall_timeout"
+                break
+            if turn_steps >= max_steps_per_turn:
+                transcript.stop_reason = "step_budget_exceeded"
+                break
+
+            turn_steps += 1
+            transcript.steps += 1
+            try:
+                resp = client.chat(
+                    messages,
+                    tools=tools,
+                    temperature=temperature,
+                    seed=seed,
+                )
+            except InfraError as exc:
+                transcript.stop_reason = "infra_error"
+                transcript.infra_error = f"{exc.error_type}: {exc}"
+                transcript.turns.append(turn_rec)
+                transcript.telemetry = _finalize_telemetry(
+                    ttfts,
+                    decode_rates,
+                    prompt_tokens,
+                    completion_tokens,
+                    reasoning_tokens,
+                    visible_tokens,
+                    transcript,
+                    time.perf_counter() - t0,
+                )
+                return transcript
+
+            tel = resp.telemetry
+            if tel.ttft_s is not None:
+                ttfts.append(tel.ttft_s)
+            if tel.decode_tok_s is not None:
+                decode_rates.append(tel.decode_tok_s)
+            prompt_tokens += tel.prompt_tokens
+            completion_tokens += tel.completion_tokens
+            reasoning_tokens += tel.reasoning_tokens
+            visible_tokens += tel.visible_tokens
+            transcript.malformed_tool_args += tel.malformed_tool_args
+            transcript.markup_leaks.extend(tel.markup_leaks)
+            transcript.undeclared_tools.extend(tel.undeclared_tools)
+
+            assistant_msg: dict[str, Any] = {"role": "assistant", "content": resp.content}
+            if resp.tool_calls:
+                assistant_msg["tool_calls"] = [
+                    {
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {"name": tc.name, "arguments": tc.arguments_raw},
+                    }
+                    for tc in resp.tool_calls
+                ]
+            messages.append(assistant_msg)
+
+            if not resp.tool_calls or tool_executor is None:
+                turn_rec.assistant_text = resp.content
+                break
+
+            for tc in resp.tool_calls:
+                if tc.malformed or tc.arguments is None:
+                    result: dict[str, Any] = {"ok": False, "error": "malformed_tool_arguments_json"}
+                    args_dict: dict[str, Any] = {}
+                else:
+                    args_dict = tc.arguments
+                    result = tool_executor(tc.name, args_dict)
+                recorded = RecordedToolCall(
+                    turn=turn_idx,
+                    name=tc.name,
+                    arguments=args_dict,
+                    result=result,
+                    malformed=tc.malformed,
+                )
+                turn_rec.tool_calls.append(recorded)
+                transcript.tool_calls.append(recorded)
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "name": tc.name,
+                        "content": json.dumps(result),
+                    }
+                )
+
+        transcript.turns.append(turn_rec)
+        if transcript.stop_reason != "completed":
+            break
+
+    transcript.telemetry = _finalize_telemetry(
+        ttfts,
+        decode_rates,
+        prompt_tokens,
+        completion_tokens,
+        reasoning_tokens,
+        visible_tokens,
+        transcript,
+        time.perf_counter() - t0,
+    )
+    return transcript
+
+
+def _finalize_telemetry(
+    ttfts: list[float],
+    decode_rates: list[float],
+    prompt_tokens: int,
+    completion_tokens: int,
+    reasoning_tokens: int,
+    visible_tokens: int,
+    transcript: ChatTranscript,
+    wall_s: float,
+) -> dict[str, Any]:
+    return {
+        "ttft_s": statistics.median(ttfts) if ttfts else None,
+        "decode_tok_s": statistics.median(decode_rates) if decode_rates else None,
+        "total_s": wall_s,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "reasoning_tokens": reasoning_tokens,
+        "visible_tokens": visible_tokens,
+        "malformed_tool_args": transcript.malformed_tool_args,
+        "markup_leaks": list(transcript.markup_leaks),
+        "undeclared_tools": list(transcript.undeclared_tools),
+    }

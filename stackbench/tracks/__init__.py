@@ -5,8 +5,13 @@ from pathlib import Path
 
 from stackbench import TRACK_VERSIONS
 from stackbench.packs import Case, MilestoneSuite, TaskPack, load_pack_dir
+from stackbench.tracks.agent import build_agent_cases
+from stackbench.tracks.anchor import build_anchor_cases
+from stackbench.tracks.longctx import build_longctx_cases
 from stackbench.tracks.perf import build_perf_cases
 from stackbench.tracks.reso_pipeline.orchestrator import build_reso_cases
+from stackbench.tracks.structured import build_structured_cases
+from stackbench.tracks.vision import build_vision_cases
 
 
 @dataclass
@@ -43,7 +48,11 @@ def build_registry(
     pack_dirs: list[Path | str] | None = None,
     perf_contexts: list[int] | None = None,
     perf_concurrencies: list[int] | None = None,
+    longctx_depths: list[int] | None = None,
     reso_mode: str | None = None,
+    include_vision: bool = True,
+    with_anchor: bool = False,
+    include_swebench: bool = False,
 ) -> Registry:
     reg = Registry()
     reg.cases.extend(
@@ -54,6 +63,18 @@ def build_registry(
         )
     )
     reg.cases.extend(build_reso_cases(profile=profile, mode=reso_mode))
+    reg.cases.extend(build_agent_cases())
+    reg.cases.extend(build_longctx_cases(profile=profile, depths=longctx_depths))
+    reg.cases.extend(build_structured_cases())
+    if include_vision:
+        reg.cases.extend(build_vision_cases())
+    reg.cases.extend(
+        build_anchor_cases(
+            profile=profile,
+            include_polyglot=with_anchor,
+            include_swebench=include_swebench,
+        )
+    )
 
     if pack_dirs:
         for pdir in pack_dirs:

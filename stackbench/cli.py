@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -15,6 +14,7 @@ from stackbench.runner import default_run_id, run_benchmark
 from stackbench.schema import RunMetadata
 from stackbench.stats import compare_runs, format_comparison_markdown, load_run_dir
 from stackbench.tracks import build_registry
+from stackbench.tracks.anchor import check_anchor_environment
 
 
 def _parse_int_csv(raw: str | None) -> list[int] | None:
@@ -24,7 +24,14 @@ def _parse_int_csv(raw: str | None) -> list[int] | None:
 
 
 def _cmd_list(args: argparse.Namespace) -> int:
-    reg = build_registry(profile=args.profile, pack_dirs=args.pack_dir, reso_mode=args.mode)
+    reg = build_registry(
+        profile=args.profile,
+        pack_dirs=args.pack_dir,
+        reso_mode=args.mode,
+        include_vision=not args.no_vision,
+        with_anchor=args.with_anchor,
+        include_swebench=args.include_swebench,
+    )
     cases = reg.cases_for(tracks=args.track)
     if args.json:
         payload = {
@@ -42,7 +49,7 @@ def _cmd_list(args: argparse.Namespace) -> int:
         print(json.dumps(payload, indent=2))
         return 0
 
-    print(f"stackbench {SUITE_VERSION}")
+    print(f"stackbench {SUITE_VERSION} ({len(cases)} cases across {len(reg.track_names())} tracks)")
     for case in cases:
         print(f"  {case.track}/{case.case_id}: {case.description}")
     return 0
@@ -54,7 +61,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
         pack_dirs=args.pack_dir,
         perf_contexts=_parse_int_csv(args.perf_contexts),
         perf_concurrencies=_parse_int_csv(args.perf_concurrencies),
+        longctx_depths=_parse_int_csv(args.longctx_depths),
         reso_mode=args.mode,
+        include_vision=not args.no_vision,
+        with_anchor=args.with_anchor,
+        include_swebench=args.include_swebench,
     )
 
     client = OpenAICompatClient(
@@ -156,23 +167,7 @@ def _cmd_validate(args: argparse.Namespace) -> int:
 
 
 def _cmd_anchor_check(_args: argparse.Namespace) -> int:
-    tools = {
-        "python3": shutil.which("python3"),
-        "node": shutil.which("node"),
-        "go": shutil.which("go"),
-        "cargo": shutil.which("cargo"),
-        "javac": shutil.which("javac"),
-        "g++": shutil.which("g++") or shutil.which("clang++"),
-        "docker": shutil.which("docker"),
-    }
-    report = {
-        "available": {k: bool(v) for k, v in tools.items()},
-        "polyglot_ready": all(
-            tools[k] is not None for k in ("python3", "node", "go", "cargo", "javac", "g++")
-        ),
-        "swebench_ready": tools["docker"] is not None,
-    }
-    print(json.dumps(report, indent=2))
+    print(json.dumps(check_anchor_environment(), indent=2))
     return 0
 
 
@@ -185,6 +180,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("--mode", choices=["isolated", "continuous", "both"], default=None)
     p_list.add_argument("--track", action="append", help="Filter by track name")
     p_list.add_argument("--pack-dir", action="append", help="Load external task pack directory")
+    p_list.add_argument("--no-vision", action="store_true", help="Exclude vision track")
+    p_list.add_argument("--with-anchor", action="store_true", help="Include Aider Polyglot anchor")
+    p_list.add_argument("--include-swebench", action="store_true", help="Include SWE-bench Verified anchor")
     p_list.add_argument("--json", action="store_true", help="Output JSON")
     p_list.set_defaults(func=_cmd_list)
 
@@ -207,6 +205,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--pack-dir", action="append", help="Load external task pack directory")
     p_run.add_argument("--perf-contexts", default=None, help="Comma-separated prefill context lengths")
     p_run.add_argument("--perf-concurrencies", default=None, help="Comma-separated decode concurrency levels")
+    p_run.add_argument("--longctx-depths", default=None, help="Comma-separated longctx token depths")
+    p_run.add_argument("--no-vision", action="store_true", help="Skip vision track")
+    p_run.add_argument("--with-anchor", action="store_true", help="Include Aider Polyglot anchor")
+    p_run.add_argument("--include-swebench", action="store_true", help="Include SWE-bench Verified anchor")
     p_run.add_argument("--hardware-profile", default="unspecified")
     p_run.add_argument("--engine", default="unspecified")
     p_run.add_argument("--engine-version", default="unspecified")
