@@ -24,7 +24,7 @@ def _parse_int_csv(raw: str | None) -> list[int] | None:
 
 
 def _cmd_list(args: argparse.Namespace) -> int:
-    reg = build_registry(profile=args.profile, pack_dirs=args.pack_dir)
+    reg = build_registry(profile=args.profile, pack_dirs=args.pack_dir, reso_mode=args.mode)
     cases = reg.cases_for(tracks=args.track)
     if args.json:
         payload = {
@@ -54,6 +54,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         pack_dirs=args.pack_dir,
         perf_contexts=_parse_int_csv(args.perf_contexts),
         perf_concurrencies=_parse_int_csv(args.perf_concurrencies),
+        reso_mode=args.mode,
     )
 
     client = OpenAICompatClient(
@@ -181,6 +182,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_list = sub.add_parser("list", help="List available tracks and cases")
     p_list.add_argument("--profile", choices=["fast", "full", "ab"], default="fast")
+    p_list.add_argument("--mode", choices=["isolated", "continuous", "both"], default=None)
     p_list.add_argument("--track", action="append", help="Filter by track name")
     p_list.add_argument("--pack-dir", action="append", help="Load external task pack directory")
     p_list.add_argument("--json", action="store_true", help="Output JSON")
@@ -188,6 +190,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_run = sub.add_parser("run", help="Run benchmark tracks")
     p_run.add_argument("--profile", choices=["fast", "full", "ab"], default="fast")
+    p_run.add_argument("--mode", choices=["isolated", "continuous", "both"], default=None)
     p_run.add_argument("--track", action="append", help="Track(s) to execute")
     p_run.add_argument("--cases", action="append", help="Specific case ID(s) to execute")
     p_run.add_argument("--repeats", type=int, default=None, help="Override repeat count")

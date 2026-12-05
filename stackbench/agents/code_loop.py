@@ -1,0 +1,454 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+import signal
+import subprocess
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from stackbench.client import InfraError, OpenAICompatClient
+
+CODE_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a workspace file with 1-based line numbers.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "start_line": {"type": "integer", "default": 1},
+                    "end_line": {"type": "integer", "default": 250},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_files",
+            "description": "Search workspace files by regex or substring pattern.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string"},
+                    "glob": {"type": "string", "default": "*"},
+                },
+                "required": ["pattern"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "edit_file",
+            "description": "Replace one exact occurrence of target text in a workspace file.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "target": {"type": "string"},
+                    "replacement": {"type": "string"},
+                },
+                "required": ["path", "target", "replacement"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "Create or overwrite a file inside the workspace.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_command",
+            "description": "Run a shell command inside the workspace with offline proxy env.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "cmd": {"type": "string"},
+                    "timeout_s": {"type": "integer", "default": 60},
+                },
+                "required": ["cmd"],
+            },
+        },
+    },
+]
+
+
+class SandboxContainmentError(ValueError):
+    pass
+
+
+class CodingSandbox:
+    """Workspace-confined tool executor for coding benchmarks."""
+
+    def __init__(self, workspace_root: Path, python_executable: str | None = None) -> None:
+        self.workspace_root = workspace_root.resolve()
+        self.python_executable = python_executable
+        self.edit_apply_attempts = 0
+        self.edit_apply_errors = 0
+        self.edit_error_log: list[dict[str, str]] = []
+
+    def resolve_path(self, rel_path: str) -> Path:
+        raw = Path(rel_path)
+        candidate = (raw if raw.is_absolute() else (self.workspace_root / raw)).resolve()
+        if not candidate.is_relative_to(self.workspace_root):
+            raise SandboxContainmentError(f"Path escapes workspace root: {rel_path}")
+        return candidate
+
+    def read_file(self, path: str, start_line: int = 1, end_line: int = 250) -> dict[str, Any]:
+        target = self.resolve_path(path)
+        if not target.is_file():
+            return {"ok": False, "error": f"file_not_found: {path}"}
+        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+        start = max(1, int(start_line))
+        end = max(start, int(end_line))
+        slice_lines = lines[start - 1 : end]
+        numbered = [f"{idx}: {line}" for idx, line in enumerate(slice_lines, start=start)]
+        return {
+            "ok": True,
+            "path": str(target.relative_to(self.workspace_root)),
+            "total_lines": len(lines),
+            "start_line": start,
+            "end_line": min(end, len(lines)),
+            "content": "\n".join(numbered),
+        }
+
+    def search_files(self, pattern: str, glob: str = "*", max_matches: int = 100) -> dict[str, Any]:
+        try:
+            regex = re.compile(pattern)
+        except re.error:
+            regex = re.compile(re.escape(pattern))
+
+        matches: list[str] = []
+        total_matches = 0
+        for file_path in sorted(self.workspace_root.rglob(glob)):
+            if not file_path.is_file():
+                continue
+            resolved = file_path.resolve()
+            if not resolved.is_relative_to(self.workspace_root):
+                continue
+            if any(part in {".git", "__pycache__", ".pytest_cache"} for part in file_path.parts):
+                continue
+            rel = str(file_path.relative_to(self.workspace_root))
+            try:
+                text = file_path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            for lineno, line in enumerate(text.splitlines(), start=1):
+                if regex.search(line):
+                    total_matches += 1
+                    if len(matches) < max_matches:
+                        matches.append(f"{rel}:{lineno}:{line}")
+        return {
+            "ok": True,
+            "match_count": total_matches,
+            "truncated": total_matches > max_matches,
+            "matches": matches,
+        }
+
+    def edit_file(self, path: str, target: str, replacement: str) -> dict[str, Any]:
+        self.edit_apply_attempts += 1
+        try:
+            file_path = self.resolve_path(path)
+        except SandboxContainmentError as exc:
+            self.edit_apply_errors += 1
+            self.edit_error_log.append({"path": path, "reason": "containment_error"})
+            return {"ok": False, "error": str(exc)}
+
+        if not file_path.is_file():
+            self.edit_apply_errors += 1
+            self.edit_error_log.append({"path": path, "reason": "file_not_found"})
+            return {"ok": False, "error": f"file_not_found: {path}"}
+
+        content = file_path.read_text(encoding="utf-8")
+        occurrences = content.count(target)
+        if occurrences == 0:
+            self.edit_apply_errors += 1
+            self.edit_error_log.append({"path": path, "reason": "not_found"})
+            return {"ok": False, "error": "not_found"}
+        if occurrences > 1:
+            self.edit_apply_errors += 1
+            self.edit_error_log.append({"path": path, "reason": "ambiguous_match"})
+            return {"ok": False, "error": f"ambiguous_match ({occurrences} occurrences)"}
+
+        updated = content.replace(target, replacement, 1)
+        file_path.write_text(updated, encoding="utf-8")
+        return {"ok": True, "path": str(file_path.relative_to(self.workspace_root))}
+
+    def write_file(self, path: str, content: str) -> dict[str, Any]:
+        file_path = self.resolve_path(path)
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        file_path.write_text(content, encoding="utf-8")
+        return {"ok": True, "path": str(file_path.relative_to(self.workspace_root)), "bytes": len(content.encode("utf-8"))}
+
+    def run_command(self, cmd: str, timeout_s: int = 60) -> dict[str, Any]:
+        env = dict(os.environ)
+        env["HTTP_PROXY"] = "http://127.0.0.1:0"
+        env["HTTPS_PROXY"] = "http://127.0.0.1:0"
+        env["ALL_PROXY"] = "http://127.0.0.1:0"
+        env["NO_PROXY"] = "127.0.0.1,localhost"
+        env["PYTHONPATH"] = str(self.workspace_root)
+        if self.python_executable:
+            py_bin = str(Path(self.python_executable).parent)
+            env["PATH"] = f"{py_bin}{os.pathsep}{env.get('PATH', '')}"
+
+        proc = subprocess.Popen(
+            cmd,
+            shell=True,
+            cwd=str(self.workspace_root),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        timed_out = False
+        try:
+            stdout, stderr = proc.communicate(timeout=max(1, int(timeout_s)))
+            exit_code = proc.returncode
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            stdout, stderr = proc.communicate()
+            exit_code = -9
+
+        return {
+            "exit_code": exit_code,
+            "stdout": stdout,
+            "stderr": stderr,
+            "timed_out": timed_out,
+        }
+
+    def dispatch(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        try:
+            if name == "read_file":
+                return self.read_file(
+                    path=str(arguments["path"]),
+                    start_line=int(arguments.get("start_line", 1)),
+                    end_line=int(arguments.get("end_line", 250)),
+                )
+            if name == "search_files":
+                return self.search_files(
+                    pattern=str(arguments["pattern"]),
+                    glob=str(arguments.get("glob", "*")),
+                )
+            if name == "edit_file":
+                return self.edit_file(
+                    path=str(arguments["path"]),
+                    target=str(arguments["target"]),
+                    replacement=str(arguments["replacement"]),
+                )
+            if name == "write_file":
+                return self.write_file(
+                    path=str(arguments["path"]),
+                    content=str(arguments["content"]),
+                )
+            if name == "run_command":
+                return self.run_command(
+                    cmd=str(arguments["cmd"]),
+                    timeout_s=int(arguments.get("timeout_s", 60)),
+                )
+            return {"ok": False, "error": f"unknown_tool: {name}"}
+        except (SandboxContainmentError, KeyError, TypeError, ValueError) as exc:
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+@dataclass
+class CodeLoopResult:
+    stop_reason: str
+    final_message: str
+    steps: int
+    wall_s: float
+    edit_apply_attempts: int
+    edit_apply_errors: int
+    edit_error_log: list[dict[str, str]]
+    telemetry: dict[str, Any] = field(default_factory=dict)
+    infra_error: str | None = None
+
+
+def run_code_loop(
+    *,
+    client: OpenAICompatClient,
+    sandbox: CodingSandbox,
+    system_prompt: str,
+    user_prompt: str,
+    max_steps: int = 40,
+    wall_timeout_s: float = 900.0,
+    temperature: float | None = None,
+    seed: int | None = None,
+) -> CodeLoopResult:
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
+
+    t0 = time.perf_counter()
+    steps = 0
+    ttfts: list[float] = []
+    decode_rates: list[float] = []
+    prompt_tokens = 0
+    completion_tokens = 0
+    reasoning_tokens = 0
+    visible_tokens = 0
+    malformed_tool_args = 0
+    markup_leaks: list[str] = []
+    undeclared_tools: list[str] = []
+    final_message = ""
+    stop_reason = "completed"
+
+    while True:
+        if time.perf_counter() - t0 >= wall_timeout_s:
+            stop_reason = "wall_timeout"
+            break
+        if steps >= max_steps:
+            stop_reason = "step_budget_exceeded"
+            break
+
+        steps += 1
+        try:
+            resp = client.chat(
+                messages,
+                tools=CODE_TOOLS,
+                temperature=temperature,
+                seed=seed,
+            )
+        except InfraError as exc:
+            return CodeLoopResult(
+                stop_reason="infra_error",
+                final_message="",
+                steps=steps,
+                wall_s=time.perf_counter() - t0,
+                edit_apply_attempts=sandbox.edit_apply_attempts,
+                edit_apply_errors=sandbox.edit_apply_errors,
+                edit_error_log=list(sandbox.edit_error_log),
+                telemetry=_agg_telemetry(
+                    ttfts,
+                    decode_rates,
+                    prompt_tokens,
+                    completion_tokens,
+                    reasoning_tokens,
+                    visible_tokens,
+                    malformed_tool_args,
+                    markup_leaks,
+                    undeclared_tools,
+                    time.perf_counter() - t0,
+                ),
+                infra_error=f"{exc.error_type}: {exc}",
+            )
+
+        tel = resp.telemetry
+        if tel.ttft_s is not None:
+            ttfts.append(tel.ttft_s)
+        if tel.decode_tok_s is not None:
+            decode_rates.append(tel.decode_tok_s)
+        prompt_tokens += tel.prompt_tokens
+        completion_tokens += tel.completion_tokens
+        reasoning_tokens += tel.reasoning_tokens
+        visible_tokens += tel.visible_tokens
+        malformed_tool_args += tel.malformed_tool_args
+        markup_leaks.extend(tel.markup_leaks)
+        undeclared_tools.extend(tel.undeclared_tools)
+
+        assistant_msg: dict[str, Any] = {"role": "assistant", "content": resp.content}
+        if resp.tool_calls:
+            assistant_msg["tool_calls"] = [
+                {
+                    "id": tc.id,
+                    "type": "function",
+                    "function": {"name": tc.name, "arguments": tc.arguments_raw},
+                }
+                for tc in resp.tool_calls
+            ]
+        messages.append(assistant_msg)
+
+        if not resp.tool_calls:
+            final_message = resp.content
+            stop_reason = "completed"
+            break
+
+        for tc in resp.tool_calls:
+            if tc.malformed or tc.arguments is None:
+                tool_out: dict[str, Any] = {"ok": False, "error": "malformed_tool_arguments_json"}
+            else:
+                tool_out = sandbox.dispatch(tc.name, tc.arguments)
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tc.id,
+                    "name": tc.name,
+                    "content": json.dumps(tool_out),
+                }
+            )
+
+    wall_s = time.perf_counter() - t0
+    return CodeLoopResult(
+        stop_reason=stop_reason,
+        final_message=final_message,
+        steps=steps,
+        wall_s=wall_s,
+        edit_apply_attempts=sandbox.edit_apply_attempts,
+        edit_apply_errors=sandbox.edit_apply_errors,
+        edit_error_log=list(sandbox.edit_error_log),
+        telemetry=_agg_telemetry(
+            ttfts,
+            decode_rates,
+            prompt_tokens,
+            completion_tokens,
+            reasoning_tokens,
+            visible_tokens,
+            malformed_tool_args,
+            markup_leaks,
+            undeclared_tools,
+            wall_s,
+        ),
+    )
+
+
+def _agg_telemetry(
+    ttfts: list[float],
+    decode_rates: list[float],
+    prompt_tokens: int,
+    completion_tokens: int,
+    reasoning_tokens: int,
+    visible_tokens: int,
+    malformed_tool_args: int,
+    markup_leaks: list[str],
+    undeclared_tools: list[str],
+    wall_s: float,
+) -> dict[str, Any]:
+    import statistics
+
+    return {
+        "ttft_s": statistics.median(ttfts) if ttfts else None,
+        "decode_tok_s": statistics.median(decode_rates) if decode_rates else None,
+        "total_s": wall_s,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "reasoning_tokens": reasoning_tokens,
+        "visible_tokens": visible_tokens,
+        "malformed_tool_args": malformed_tool_args,
+        "markup_leaks": markup_leaks,
+        "undeclared_tools": undeclared_tools,
+    }

@@ -6,6 +6,7 @@ from pathlib import Path
 from stackbench import TRACK_VERSIONS
 from stackbench.packs import Case, MilestoneSuite, TaskPack, load_pack_dir
 from stackbench.tracks.perf import build_perf_cases
+from stackbench.tracks.reso_pipeline.orchestrator import build_reso_cases
 
 
 @dataclass
@@ -42,6 +43,7 @@ def build_registry(
     pack_dirs: list[Path | str] | None = None,
     perf_contexts: list[int] | None = None,
     perf_concurrencies: list[int] | None = None,
+    reso_mode: str | None = None,
 ) -> Registry:
     reg = Registry()
     reg.cases.extend(
@@ -51,6 +53,7 @@ def build_registry(
             concurrencies=perf_concurrencies,
         )
     )
+    reg.cases.extend(build_reso_cases(profile=profile, mode=reso_mode))
 
     if pack_dirs:
         for pdir in pack_dirs:
