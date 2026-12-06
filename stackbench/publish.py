@@ -94,19 +94,37 @@ def write_publish_bundle(run_dirs: list[Path | str], out_dir: Path | str) -> dic
     return {"markdown": md_path, "csv": csv_path, "charts": charts_path}
 
 
+def _model_label(meta: dict[str, Any]) -> str:
+    weights = str(meta.get("weights") or "").strip()
+    if weights and weights != "unspecified" and "[REDACTED" not in weights:
+        return weights
+    return str(meta.get("model", "unknown"))
+
+
 def _render_markdown(entries: list[dict[str, Any]]) -> str:
     lines: list[str] = [
         "# StackBench Results",
         "",
-        "| Model | Hardware | Engine / Quant | Suite | Pass Rate (95% CI) | Median TTFT (s) | Decode tok/s | Reason % | Infra Err |",
-        "|---|---|---|---|---|---|---|---|---|",
+        "| Model | Hardware | Engine / Quant | Suite | Checks | Pass Rate (95% CI) | Clean % | Median TTFT (s) | Decode tok/s | Reason % | Infra Err |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
     ]
+    all_tracks: list[str] = sorted(
+        {t for entry in entries for t in entry["summary"]["tracks"] if t != "perf"}
+    )
     for entry in entries:
         meta = entry["meta"]
         ov = entry["summary"]["overall"]
         ci_lo, ci_hi = ov["wilson_ci_95"]
+        chk_tot = int(ov.get("checks_total", 0))
+        chk_pass = int(ov.get("checks_passed", 0))
+        chk_str = f"{chk_pass}/{chk_tot} ({100.0 * chk_pass / chk_tot:.1f}%)" if chk_tot > 0 else "n/a"
         pass_str = (
             f"{ov['pass_rate'] * 100.0:.1f}% [{ci_lo * 100.0:.1f}%, {ci_hi * 100.0:.1f}%]"
+            if ov["total_scored"] > 0
+            else "n/a"
+        )
+        clean_str = (
+            f"{ov.get('clean_completion_rate', 1.0) * 100.0:.1f}%"
             if ov["total_scored"] > 0
             else "n/a"
         )
@@ -114,10 +132,31 @@ def _render_markdown(entries: list[dict[str, Any]]) -> str:
         tps_str = f"{ov['median_decode_tok_s']:.1f}" if isinstance(ov.get("median_decode_tok_s"), (int, float)) else "n/a"
         rr_str = f"{ov['reasoning_token_ratio'] * 100.0:.1f}%"
         eng_quant = f"{meta.get('engine', 'n/a')} / {meta.get('quant', 'n/a')}"
+        model_lbl = _model_label(meta)
         lines.append(
-            f"| {meta.get('model', 'unknown')} | {meta.get('hardware_profile', 'n/a')} | {eng_quant} "
-            f"| {meta.get('suite_version', 'n/a')} | {pass_str} | {ttft_str} | {tps_str} | {rr_str} | {ov['infra_errors']} |"
+            f"| {model_lbl} | {meta.get('hardware_profile', 'n/a')} | {eng_quant} "
+            f"| {meta.get('suite_version', 'n/a')} | {chk_str} | {pass_str} | {clean_str} | {ttft_str} | {tps_str} | {rr_str} | {ov['infra_errors']} |"
         )
+
+    if all_tracks:
+        lines.extend(["", "## Per-Track Checks", ""])
+        lines.append("| Model | " + " | ".join(all_tracks) + " |")
+        lines.append("|---|" + "|".join("---" for _ in all_tracks) + "|")
+        for entry in entries:
+            meta = entry["meta"]
+            model_lbl = _model_label(meta)
+            tracks = entry["summary"]["tracks"]
+            cells: list[str] = []
+            for tname in all_tracks:
+                g = tracks.get(tname)
+                if not g or int(g.get("checks_total", 0)) == 0:
+                    cells.append("n/a")
+                else:
+                    cp = int(g["checks_passed"])
+                    ct = int(g["checks_total"])
+                    cells.append(f"{cp}/{ct} ({100.0 * cp / ct:.1f}%)")
+            lines.append(f"| {model_lbl} | " + " | ".join(cells) + " |")
+
     return "\n".join(lines) + "\n"
 
 
