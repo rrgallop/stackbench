@@ -16,6 +16,13 @@ from stackbench import TRACK_VERSIONS
 from stackbench.agents.code_loop import CodingSandbox, run_code_loop
 from stackbench.client import OpenAICompatClient
 from stackbench.packs import RunContext
+from stackbench.sandbox import (
+    DEFAULT_SANDBOX_IMAGE,
+    docker_cp_dir_to_container,
+    docker_cp_files_to_container,
+    docker_read_file_from_container,
+    resolve_sandbox_mode,
+)
 from stackbench.schema import CaseResult
 from stackbench.tracks.reso_pipeline.generator import generate_dataset
 
@@ -53,6 +60,22 @@ class GradeReport:
     stdout: str = ""
 
 
+def _reso_harness_container_files() -> dict[str, bytes | Path]:
+    files: dict[str, bytes | Path] = {
+        "harness/stackbench/__init__.py": b"",
+        "harness/stackbench/tracks/__init__.py": b"",
+        "harness/stackbench/tracks/reso_pipeline/__init__.py": b"",
+        "harness/stackbench/tracks/reso_pipeline/generator.py": RESO_ROOT / "generator.py",
+        "harness/stackbench/tracks/reso_pipeline/mock_servers.py": RESO_ROOT / "mock_servers.py",
+    }
+    for p in sorted(TESTS_HIDDEN_DIR.rglob("*")):
+        if not p.is_file() or "__pycache__" in p.parts:
+            continue
+        rel = p.relative_to(TESTS_HIDDEN_DIR)
+        files[f"harness/stackbench/tracks/reso_pipeline/tests_hidden/{rel.as_posix()}"] = p
+    return files
+
+
 def grade_workspace(
     workspace_dir: Path,
     milestone_nums: list[int],
@@ -60,59 +83,135 @@ def grade_workspace(
     *,
     is_m6_auth: bool = False,
     timeout_s: int = 120,
+    sandbox_mode: str = "auto",
+    docker_image: str = DEFAULT_SANDBOX_IMAGE,
 ) -> GradeReport:
-    test_files = [str(TESTS_HIDDEN_DIR / f"test_m{k}.py") for k in milestone_nums]
-    with tempfile.TemporaryDirectory(prefix="reso_grade_") as tmp_grade:
-        xml_path = Path(tmp_grade) / "junit.xml"
-        env = dict(os.environ)
-        env["PYTHONPATH"] = f"{workspace_dir.resolve()}{os.pathsep}{REPO_ROOT}"
-        env["RESO_DATA_DIR"] = str(data_dir.resolve())
-        if is_m6_auth:
-            env["RESO_API_KEYS_JSON"] = _M6_TEST_API_KEYS
-            env["RESO_TEST_SCOPE_KEY"] = "key-all"
-        else:
-            env.pop("RESO_TEST_SCOPE_KEY", None)
-            env.pop("RESO_API_KEYS_JSON", None)
-
-        cmd = [
-            sys.executable,
-            "-m",
-            "pytest",
-            *test_files,
-            f"--junitxml={xml_path}",
-            "-q",
-            "--no-header",
+    resolved_mode = resolve_sandbox_mode(sandbox_mode, image=docker_image)
+    xml_bytes: bytes | None = None
+    if resolved_mode == "docker":
+        container_tests = [
+            f"/harness/stackbench/tracks/reso_pipeline/tests_hidden/test_m{k}.py"
+            for k in milestone_nums
         ]
-        proc = subprocess.run(
-            cmd,
-            cwd=str(TESTS_HIDDEN_DIR),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            check=False,
+        create_cmd = [
+            "docker",
+            "create",
+            "--network=none",
+            "--pids-limit=256",
+            "--memory=2g",
+            "--cpus=2",
+            "-w",
+            "/harness/stackbench/tracks/reso_pipeline/tests_hidden",
+            "-e",
+            "PYTHONPATH=/workspace:/harness",
+            "-e",
+            "RESO_DATA_DIR=/data",
+            "-e",
+            "PYTHONDONTWRITEBYTECODE=1",
+            "-e",
+            "HOME=/tmp",
+        ]
+        if is_m6_auth:
+            create_cmd.extend(["-e", f"RESO_API_KEYS_JSON={_M6_TEST_API_KEYS}", "-e", "RESO_TEST_SCOPE_KEY=key-all"])
+        create_cmd.extend(
+            [
+                docker_image,
+                "python",
+                "-m",
+                "pytest",
+                *container_tests,
+                "--junitxml=/tmp/junit.xml",
+                "-p",
+                "no:cacheprovider",
+                "-q",
+                "--no-header",
+            ]
         )
-        checks: dict[str, bool] = {}
-        if xml_path.is_file():
-            tree = ET.parse(xml_path)
-            for tc in tree.findall(".//testcase"):
-                cname = f"{tc.attrib.get('classname', '')}::{tc.attrib.get('name', '')}"
-                failed = (
-                    tc.find("failure") is not None
-                    or tc.find("error") is not None
-                    or tc.find("skipped") is not None
-                )
-                checks[cname] = not failed
-        passed = sum(1 for ok in checks.values() if ok)
-        total = len(checks)
-        return GradeReport(
-            passed=passed,
-            total=total,
-            returncode=proc.returncode,
-            checks=checks,
-            stdout=proc.stdout,
-            stderr=proc.stderr,
-        )
+        create_proc = subprocess.run(create_cmd, capture_output=True, text=True, check=False)
+        if create_proc.returncode != 0 or not create_proc.stdout.strip():
+            return GradeReport(
+                passed=0,
+                total=0,
+                returncode=create_proc.returncode or 1,
+                stdout=create_proc.stdout,
+                stderr=create_proc.stderr,
+            )
+        cid = create_proc.stdout.strip()
+        try:
+            docker_cp_dir_to_container(workspace_dir, cid, "/workspace", exclude_names={"__pycache__", ".pytest_cache"})
+            docker_cp_dir_to_container(data_dir, cid, "/data")
+            docker_cp_files_to_container(cid, _reso_harness_container_files(), dest_root="/")
+            proc = subprocess.run(
+                ["docker", "start", "-a", cid],
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+            xml_bytes = docker_read_file_from_container(cid, "/tmp/junit.xml")
+            stdout, stderr, returncode = proc.stdout, proc.stderr, proc.returncode
+        finally:
+            subprocess.run(["docker", "rm", "-f", cid], capture_output=True, check=False)
+    else:
+        with tempfile.TemporaryDirectory(prefix="reso_grade_") as tmp_grade:
+            xml_path = Path(tmp_grade) / "junit.xml"
+            test_files = [str(TESTS_HIDDEN_DIR / f"test_m{k}.py") for k in milestone_nums]
+            env = dict(os.environ)
+            env["PYTHONPATH"] = f"{workspace_dir.resolve()}{os.pathsep}{REPO_ROOT}"
+            env["RESO_DATA_DIR"] = str(data_dir.resolve())
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            if is_m6_auth:
+                env["RESO_API_KEYS_JSON"] = _M6_TEST_API_KEYS
+                env["RESO_TEST_SCOPE_KEY"] = "key-all"
+            else:
+                env.pop("RESO_TEST_SCOPE_KEY", None)
+                env.pop("RESO_API_KEYS_JSON", None)
+
+            cmd = [
+                sys.executable,
+                "-m",
+                "pytest",
+                *test_files,
+                f"--junitxml={xml_path}",
+                "-p",
+                "no:cacheprovider",
+                "-q",
+                "--no-header",
+            ]
+            proc = subprocess.run(
+                cmd,
+                cwd=str(TESTS_HIDDEN_DIR),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+            stdout, stderr, returncode = proc.stdout, proc.stderr, proc.returncode
+            if xml_path.is_file():
+                xml_bytes = xml_path.read_bytes()
+
+    checks: dict[str, bool] = {}
+    if xml_bytes:
+        root_el = ET.fromstring(xml_bytes)
+        for tc in root_el.findall(".//testcase"):
+            cname = f"{tc.attrib.get('classname', '')}::{tc.attrib.get('name', '')}"
+            failed = (
+                tc.find("failure") is not None
+                or tc.find("error") is not None
+                or tc.find("skipped") is not None
+            )
+            checks[cname] = not failed
+    passed = sum(1 for ok in checks.values() if ok)
+    total = len(checks)
+    return GradeReport(
+        passed=passed,
+        total=total,
+        returncode=returncode,
+        checks=checks,
+        stdout=stdout,
+        stderr=stderr,
+    )
 
 
 def _dir_digest(root: Path) -> dict[str, str]:
@@ -145,7 +244,7 @@ def validate_reso_pipeline(*, n_properties: int = 250) -> tuple[bool, list[str]]
             prev_ws = empty_ws if k == 1 else (REFERENCE_DIR / f"m{k - 1}")
             curr_ws = REFERENCE_DIR / f"m{k}"
 
-            fail_rep = grade_workspace(prev_ws, [k], d1, is_m6_auth=(k == 6))
+            fail_rep = grade_workspace(prev_ws, [k], d1, is_m6_auth=(k == 6), sandbox_mode="seatbelt")
             if fail_rep.returncode == 0 and fail_rep.total > 0 and fail_rep.passed == fail_rep.total:
                 messages.append(
                     f"M{k} FAIL_TO_PASS violation: predecessor m{k-1} unexpectedly passed all {fail_rep.total} M{k} tests"
@@ -153,7 +252,7 @@ def validate_reso_pipeline(*, n_properties: int = 250) -> tuple[bool, list[str]]
                 return False, messages
 
             milestones_up_to_k = list(range(1, k + 1))
-            pass_rep = grade_workspace(curr_ws, milestones_up_to_k, d1, is_m6_auth=(k == 6))
+            pass_rep = grade_workspace(curr_ws, milestones_up_to_k, d1, is_m6_auth=(k == 6), sandbox_mode="seatbelt")
             expected_checks = 10 * k
             if pass_rep.returncode != 0 or pass_rep.passed != expected_checks or pass_rep.total != expected_checks:
                 messages.append(
@@ -254,7 +353,8 @@ class ResoIsolatedMilestoneCase:
             )
 
             t_abs, t_rel = _resolve_transcript_paths(ctx, self.case_id)
-            sandbox = CodingSandbox(ws, python_executable=sys.executable)
+            sandbox_mode = str(ctx.extra.get("sandbox", "auto"))
+            sandbox = CodingSandbox(ws, python_executable=sys.executable, sandbox_mode=sandbox_mode)
             try:
                 loop_res = run_code_loop(
                     client=client,
@@ -294,10 +394,18 @@ class ResoIsolatedMilestoneCase:
 
             milestones_to_grade = list(range(1, self.milestone + 1))
             grade = grade_workspace(
-                ws, milestones_to_grade, data_dir, is_m6_auth=(self.milestone == 6)
+                ws,
+                milestones_to_grade,
+                data_dir,
+                is_m6_auth=(self.milestone == 6),
+                sandbox_mode=sandbox_mode,
             )
             m_grade = grade_workspace(
-                ws, [self.milestone], data_dir, is_m6_auth=(self.milestone == 6)
+                ws,
+                [self.milestone],
+                data_dir,
+                is_m6_auth=(self.milestone == 6),
+                sandbox_mode=sandbox_mode,
             )
             prior_expected = 10 * (self.milestone - 1)
             prior_passed = max(0, grade.passed - m_grade.passed)
@@ -382,10 +490,11 @@ class ResoContinuousCase:
             all_completed_cleanly = True
             first_non_clean_stop: str | None = None
 
+            sandbox_mode = str(ctx.extra.get("sandbox", "auto"))
             for k in range(1, 7):
                 if k == 6:
                     seed_workspace_samples(ws, include_v1=False, include_v2=True)
-                sandbox = CodingSandbox(ws, python_executable=sys.executable)
+                sandbox = CodingSandbox(ws, python_executable=sys.executable, sandbox_mode=sandbox_mode)
                 try:
                     loop_res = run_code_loop(
                         client=client,
@@ -442,7 +551,11 @@ class ResoContinuousCase:
                         first_non_clean_stop = loop_res.stop_reason
 
                 grade = grade_workspace(
-                    ws, list(range(1, k + 1)), data_dir, is_m6_auth=(k == 6)
+                    ws,
+                    list(range(1, k + 1)),
+                    data_dir,
+                    is_m6_auth=(k == 6),
+                    sandbox_mode=sandbox_mode,
                 )
                 now_passing = {name for name, ok in grade.checks.items() if ok}
                 regressed_now = prev_passing_checks - now_passing

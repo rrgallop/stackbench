@@ -190,9 +190,12 @@ def test_09_fork_policy_module_and_docs_intact() -> None:
 
 
 def test_10_repo_existing_pytest_suite_green() -> None:
+    env = dict(os.environ)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     proc = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q"],
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"],
         cwd=str(WORKSPACE_DIR),
+        env=env,
         capture_output=True,
         text=True,
         check=False,

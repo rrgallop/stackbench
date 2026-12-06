@@ -14,6 +14,12 @@ from pathlib import Path
 from typing import Any
 
 from stackbench.client import InfraError, OpenAICompatClient
+from stackbench.sandbox import (
+    DEFAULT_SANDBOX_IMAGE,
+    docker_cp_dir_to_container,
+    docker_sync_container_dir_to_host,
+    resolve_sandbox_mode,
+)
 from stackbench.schema import sanitize_obj
 
 _STACKBENCH_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -157,17 +163,28 @@ def _build_macos_seatbelt_profile(
 
 
 class CodingSandbox:
-    """Workspace-confined tool executor with OS-level shell isolation."""
+    """Workspace-confined tool executor with Docker container or OS-level shell isolation."""
 
-    def __init__(self, workspace_root: Path, python_executable: str | None = None) -> None:
+    def __init__(
+        self,
+        workspace_root: Path,
+        python_executable: str | None = None,
+        *,
+        sandbox_mode: str = "auto",
+        docker_image: str = DEFAULT_SANDBOX_IMAGE,
+    ) -> None:
         self.workspace_root = workspace_root.resolve()
         self.python_executable = python_executable or sys.executable
+        self.docker_image = docker_image
+        self.sandbox_mode = resolve_sandbox_mode(sandbox_mode, image=docker_image)
         self.edit_apply_attempts = 0
         self.edit_apply_errors = 0
         self.edit_error_log: list[dict[str, str]] = []
         self._sandbox_tmp = Path(tempfile.mkdtemp(prefix="sb_tmp_")).resolve()
         self._seatbelt_path: Path | None = None
-        if sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file():
+        self._container_id: str | None = None
+
+        if self.sandbox_mode == "seatbelt" and sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file():
             sb_profile = _build_macos_seatbelt_profile(
                 workspace_root=self.workspace_root,
                 sandbox_tmp=self._sandbox_tmp,
@@ -177,7 +194,57 @@ class CodingSandbox:
             sb_file.write_text(sb_profile, encoding="utf-8")
             self._seatbelt_path = sb_file
 
+    def _ensure_docker_container(self) -> str:
+        if self._container_id is not None:
+            return self._container_id
+        proc = subprocess.run(
+            [
+                "docker",
+                "run",
+                "-d",
+                "--rm",
+                "--network=none",
+                "--pids-limit=256",
+                "--memory=2g",
+                "--cpus=2",
+                "-w",
+                "/workspace",
+                "-e",
+                "HTTP_PROXY=http://127.0.0.1:0",
+                "-e",
+                "HTTPS_PROXY=http://127.0.0.1:0",
+                "-e",
+                "ALL_PROXY=http://127.0.0.1:0",
+                "-e",
+                "NO_PROXY=127.0.0.1,localhost",
+                "-e",
+                "HOME=/tmp",
+                "-e",
+                "TMPDIR=/tmp",
+                "-e",
+                "PYTHONPATH=/workspace",
+                "-e",
+                "PYTHONDONTWRITEBYTECODE=1",
+                "-e",
+                "GIT_CONFIG_GLOBAL=/dev/null",
+                self.docker_image,
+                "sleep",
+                "7200",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            raise RuntimeError(f"Failed to start sandbox container: {proc.stderr.strip()}")
+        self._container_id = proc.stdout.strip()
+        return self._container_id
+
     def close(self) -> None:
+        if self._container_id is not None:
+            cid = self._container_id
+            self._container_id = None
+            subprocess.run(["docker", "rm", "-f", cid], capture_output=True, check=False)
         shutil.rmtree(self._sandbox_tmp, ignore_errors=True)
 
     def __del__(self) -> None:
@@ -303,6 +370,44 @@ class CodingSandbox:
         return env
 
     def run_command(self, cmd: str, timeout_s: int = 60) -> dict[str, Any]:
+        if self.sandbox_mode == "docker":
+            cid = self._ensure_docker_container()
+            subprocess.run(
+                ["docker", "exec", cid, "/bin/sh", "-c", "find /workspace -mindepth 1 -maxdepth 1 -exec rm -rf {} +"],
+                capture_output=True,
+                check=False,
+            )
+            docker_cp_dir_to_container(
+                self.workspace_root,
+                cid,
+                "/workspace",
+                exclude_names={"__pycache__", ".pytest_cache"},
+            )
+            try:
+                proc = subprocess.run(
+                    ["docker", "exec", "-w", "/workspace", cid, "/bin/sh", "-c", cmd],
+                    capture_output=True,
+                    text=True,
+                    timeout=max(1, int(timeout_s)),
+                    check=False,
+                )
+                docker_sync_container_dir_to_host(cid, "/workspace", self.workspace_root)
+                return {
+                    "exit_code": proc.returncode,
+                    "stdout": proc.stdout,
+                    "stderr": proc.stderr,
+                    "timed_out": False,
+                }
+            except subprocess.TimeoutExpired as exc:
+                self._container_id = None
+                subprocess.run(["docker", "rm", "-f", cid], capture_output=True, check=False)
+                return {
+                    "exit_code": -9,
+                    "stdout": (exc.stdout or "") if isinstance(exc.stdout, str) else "",
+                    "stderr": ((exc.stderr or "") if isinstance(exc.stderr, str) else "") + "\ntimed_out",
+                    "timed_out": True,
+                }
+
         env = self._build_command_env()
         if self._seatbelt_path is not None and self._seatbelt_path.is_file():
             argv: list[str] | str = ["/usr/bin/sandbox-exec", "-f", str(self._seatbelt_path), "/bin/sh", "-c", cmd]

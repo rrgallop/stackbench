@@ -59,6 +59,16 @@ stackbench anchor setup-polyglot
 stackbench run --track anchor --with-anchor --languages python,javascript,go,cpp --model local-model
 ```
 
+## Sandbox Isolation
+
+Coding tracks (`reso_pipeline`, `git_workflow`, and Python exercises in `anchor`) and their hidden `pytest` graders run inside ephemeral offline Docker containers (`--network=none`, with no host bind mounts; only the task workspace is streamed in and out) by default whenever Docker is reachable (`--sandbox auto`). When Docker is unavailable, `--sandbox auto` falls back to OS-level confinement (macOS `sandbox-exec` or Linux `bwrap`).
+
+```bash
+stackbench sandbox check
+stackbench sandbox build
+stackbench run --profile fast --sandbox docker --model local-model
+```
+
 Resume an interrupted run, compare two runs, or export sanitized summaries:
 
 ```bash

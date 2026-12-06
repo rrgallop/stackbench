@@ -11,6 +11,7 @@ from stackbench import SUITE_VERSION
 from stackbench.client import OpenAICompatClient
 from stackbench.publish import write_publish_bundle
 from stackbench.runner import default_run_id, run_benchmark
+from stackbench.sandbox import DEFAULT_SANDBOX_IMAGE, build_sandbox_image, check_sandbox_environment
 from stackbench.schema import RunMetadata
 from stackbench.stats import compare_runs, format_comparison_markdown, load_run_dir
 from stackbench.tracks import build_registry
@@ -109,7 +110,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         context_window=args.context_window,
     )
 
-    extra: dict[str, object] = {}
+    extra: dict[str, object] = {"sandbox": args.sandbox}
     if args.wall_timeout_s is not None:
         extra["wall_timeout_s"] = args.wall_timeout_s
     if args.max_steps is not None:
@@ -200,6 +201,17 @@ def _cmd_anchor_setup_polyglot(args: argparse.Namespace) -> int:
     return 0 if res.get("ok") else 1
 
 
+def _cmd_sandbox_check(args: argparse.Namespace) -> int:
+    print(json.dumps(check_sandbox_environment(image=args.image), indent=2))
+    return 0
+
+
+def _cmd_sandbox_build(args: argparse.Namespace) -> int:
+    res = build_sandbox_image(image=args.image)
+    print(json.dumps(res, indent=2))
+    return 0 if res.get("ok") else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="stackbench", description="StackBench evaluation harness")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -235,6 +247,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--wall-timeout-s", type=float, default=None, help="Per-milestone wall-clock budget in seconds (0 = unlimited)")
     p_run.add_argument("--max-steps", type=int, default=None, help="Max agent loop steps per coding milestone")
     p_run.add_argument("--workers", type=int, default=4, help="Concurrent worker count for non-perf jobs")
+    p_run.add_argument(
+        "--sandbox",
+        choices=["auto", "docker", "seatbelt"],
+        default="auto",
+        help="Execution sandbox for coding tracks and hidden grading (default: auto, prefers Docker)",
+    )
     p_run.add_argument("--pack-dir", action="append", help="Load external task pack directory")
     p_run.add_argument("--perf-contexts", default=None, help="Comma-separated prefill context lengths")
     p_run.add_argument("--perf-concurrencies", default=None, help="Comma-separated decode concurrency levels")
@@ -280,6 +298,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_anc_setup.add_argument("--dir", default=None, help="Target checkout directory (default ~/.cache/stackbench/polyglot-benchmark)")
     p_anc_setup.add_argument("--ref", default=None, help="Optional git commit/tag to pin")
     p_anc_setup.set_defaults(func=_cmd_anchor_setup_polyglot)
+
+    p_sb = sub.add_parser("sandbox", help="Manage Docker execution sandbox image")
+    sb_sub = p_sb.add_subparsers(dest="sandbox_cmd", required=True)
+    p_sb_chk = sb_sub.add_parser("check", help="Check Docker daemon and sandbox image availability")
+    p_sb_chk.add_argument("--image", default=DEFAULT_SANDBOX_IMAGE, help="Sandbox image tag")
+    p_sb_chk.set_defaults(func=_cmd_sandbox_check)
+
+    p_sb_bld = sb_sub.add_parser("build", help="Build the local offline Docker sandbox image")
+    p_sb_bld.add_argument("--image", default=DEFAULT_SANDBOX_IMAGE, help="Sandbox image tag")
+    p_sb_bld.set_defaults(func=_cmd_sandbox_build)
 
     return parser
 

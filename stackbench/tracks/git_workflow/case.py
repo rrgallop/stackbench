@@ -12,6 +12,12 @@ from stackbench import TRACK_VERSIONS
 from stackbench.agents.code_loop import CodingSandbox, run_code_loop
 from stackbench.client import OpenAICompatClient
 from stackbench.packs import RunContext
+from stackbench.sandbox import (
+    DEFAULT_SANDBOX_IMAGE,
+    docker_cp_dir_to_container,
+    docker_read_file_from_container,
+    resolve_sandbox_mode,
+)
 from stackbench.schema import CaseResult
 from stackbench.tracks.git_workflow.generator import RepoRefs, apply_gold_merge, generate_fork_repo
 
@@ -45,53 +51,131 @@ def grade_fork_merge_workspace(
     refs: RepoRefs,
     *,
     timeout_s: int = 90,
+    sandbox_mode: str = "auto",
+    docker_image: str = DEFAULT_SANDBOX_IMAGE,
 ) -> ForkMergeGradeReport:
-    with tempfile.TemporaryDirectory(prefix="fork_merge_grade_") as tmp_grade:
-        xml_path = Path(tmp_grade) / "junit.xml"
-        env = dict(os.environ)
-        env["FORK_MERGE_WORKSPACE"] = str(workspace_dir.resolve())
-        env["FORK_MERGE_UPSTREAM_SHA"] = refs.upstream_sha
-        env["FORK_MERGE_MAIN_SHA"] = refs.main_sha
-        env["PYTHONPATH"] = str(workspace_dir.resolve())
-
-        proc = subprocess.run(
+    resolved_mode = resolve_sandbox_mode(sandbox_mode, image=docker_image)
+    xml_bytes: bytes | None = None
+    if resolved_mode == "docker":
+        create_proc = subprocess.run(
             [
-                sys.executable,
+                "docker",
+                "create",
+                "--network=none",
+                "--pids-limit=256",
+                "--memory=2g",
+                "--cpus=2",
+                "-w",
+                "/tests_hidden",
+                "-e",
+                "FORK_MERGE_WORKSPACE=/workspace",
+                "-e",
+                f"FORK_MERGE_UPSTREAM_SHA={refs.upstream_sha}",
+                "-e",
+                f"FORK_MERGE_MAIN_SHA={refs.main_sha}",
+                "-e",
+                "PYTHONPATH=/workspace",
+                "-e",
+                "PYTHONDONTWRITEBYTECODE=1",
+                "-e",
+                "HOME=/tmp",
+                docker_image,
+                "python",
                 "-m",
                 "pytest",
-                str(HIDDEN_TEST_FILE),
-                f"--junitxml={xml_path}",
+                "/tests_hidden/test_fork_merge.py",
+                "--junitxml=/tmp/junit.xml",
+                "-p",
+                "no:cacheprovider",
                 "-q",
                 "--no-header",
             ],
-            cwd=str(GIT_WORKFLOW_ROOT / "tests_hidden"),
-            env=env,
             capture_output=True,
             text=True,
-            timeout=timeout_s,
             check=False,
         )
-        checks: dict[str, bool] = {}
-        if xml_path.is_file():
-            tree = ET.parse(xml_path)
-            for tc in tree.findall(".//testcase"):
-                cname = f"{tc.attrib.get('classname', '')}::{tc.attrib.get('name', '')}"
-                failed = (
-                    tc.find("failure") is not None
-                    or tc.find("error") is not None
-                    or tc.find("skipped") is not None
-                )
-                checks[cname] = not failed
-        passed = sum(1 for ok in checks.values() if ok)
-        total = len(checks)
-        return ForkMergeGradeReport(
-            passed=passed,
-            total=total,
-            returncode=proc.returncode,
-            checks=checks,
-            stdout=proc.stdout,
-            stderr=proc.stderr,
-        )
+        if create_proc.returncode != 0 or not create_proc.stdout.strip():
+            return ForkMergeGradeReport(
+                passed=0,
+                total=0,
+                returncode=create_proc.returncode or 1,
+                stderr=create_proc.stderr,
+                stdout=create_proc.stdout,
+            )
+        cid = create_proc.stdout.strip()
+        try:
+            docker_cp_dir_to_container(workspace_dir, cid, "/workspace", exclude_names={"__pycache__", ".pytest_cache"})
+            docker_cp_dir_to_container(
+                GIT_WORKFLOW_ROOT / "tests_hidden",
+                cid,
+                "/tests_hidden",
+                exclude_names={"__pycache__", ".pytest_cache"},
+            )
+            proc = subprocess.run(
+                ["docker", "start", "-a", cid],
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+            xml_bytes = docker_read_file_from_container(cid, "/tmp/junit.xml")
+            stdout, stderr, returncode = proc.stdout, proc.stderr, proc.returncode
+        finally:
+            subprocess.run(["docker", "rm", "-f", cid], capture_output=True, check=False)
+    else:
+        with tempfile.TemporaryDirectory(prefix="fork_merge_grade_") as tmp_grade:
+            xml_path = Path(tmp_grade) / "junit.xml"
+            env = dict(os.environ)
+            env["FORK_MERGE_WORKSPACE"] = str(workspace_dir.resolve())
+            env["FORK_MERGE_UPSTREAM_SHA"] = refs.upstream_sha
+            env["FORK_MERGE_MAIN_SHA"] = refs.main_sha
+            env["PYTHONPATH"] = str(workspace_dir.resolve())
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "pytest",
+                    str(HIDDEN_TEST_FILE),
+                    f"--junitxml={xml_path}",
+                    "-p",
+                    "no:cacheprovider",
+                    "-q",
+                    "--no-header",
+                ],
+                cwd=str(GIT_WORKFLOW_ROOT / "tests_hidden"),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+            stdout, stderr, returncode = proc.stdout, proc.stderr, proc.returncode
+            if xml_path.is_file():
+                xml_bytes = xml_path.read_bytes()
+
+    checks: dict[str, bool] = {}
+    if xml_bytes:
+        root_el = ET.fromstring(xml_bytes)
+        for tc in root_el.findall(".//testcase"):
+            cname = f"{tc.attrib.get('classname', '')}::{tc.attrib.get('name', '')}"
+            failed = (
+                tc.find("failure") is not None
+                or tc.find("error") is not None
+                or tc.find("skipped") is not None
+            )
+            checks[cname] = not failed
+    passed = sum(1 for ok in checks.values() if ok)
+    total = len(checks)
+    return ForkMergeGradeReport(
+        passed=passed,
+        total=total,
+        returncode=returncode,
+        checks=checks,
+        stdout=stdout,
+        stderr=stderr,
+    )
 
 
 def validate_git_workflow() -> tuple[bool, list[str]]:
@@ -104,12 +188,12 @@ def validate_git_workflow() -> tuple[bool, list[str]]:
         if refs_a != refs_b:
             return False, [f"Determinism check failed: {refs_a} != {refs_b}"]
 
-        pre_rep = grade_fork_merge_workspace(repo_a, refs_a)
+        pre_rep = grade_fork_merge_workspace(repo_a, refs_a, sandbox_mode="seatbelt")
         if pre_rep.returncode == 0 or pre_rep.passed == pre_rep.total:
             return False, ["FAIL_TO_PASS violation: pre-merge main unexpectedly passed all checks"]
 
         apply_gold_merge(repo_a)
-        gold_rep = grade_fork_merge_workspace(repo_a, refs_a)
+        gold_rep = grade_fork_merge_workspace(repo_a, refs_a, sandbox_mode="seatbelt")
         if gold_rep.returncode != 0 or gold_rep.passed != 10 or gold_rep.total != 10:
             return False, [
                 f"Gold merge failed: {gold_rep.passed}/{gold_rep.total}\n{gold_rep.stdout}\n{gold_rep.stderr}"
@@ -142,7 +226,8 @@ class ForkMergeConflictCase:
                     t_abs.unlink()
                 t_rel = f"transcripts/{fname}"
 
-            sandbox = CodingSandbox(ws, python_executable=sys.executable)
+            sandbox_mode = str(ctx.extra.get("sandbox", "auto"))
+            sandbox = CodingSandbox(ws, python_executable=sys.executable, sandbox_mode=sandbox_mode)
             try:
                 loop_res = run_code_loop(
                     client=client,
@@ -180,7 +265,7 @@ class ForkMergeConflictCase:
                     error=loop_res.infra_error,
                 )
 
-            grade = grade_fork_merge_workspace(ws, refs)
+            grade = grade_fork_merge_workspace(ws, refs, sandbox_mode=sandbox_mode)
             completed_cleanly = loop_res.stop_reason == "completed"
             checks_all_green = grade.total == 10 and grade.passed == 10 and grade.returncode == 0
             passed_strict = checks_all_green and completed_cleanly

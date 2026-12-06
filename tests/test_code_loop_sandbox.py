@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -9,7 +10,12 @@ import pytest
 
 from stackbench.agents.code_loop import CodingSandbox, run_code_loop
 from stackbench.client import OpenAICompatClient
+from stackbench.sandbox import docker_daemon_reachable
 from stackbench.stats import compare_runs
+from stackbench.tracks.git_workflow.case import grade_fork_merge_workspace
+from stackbench.tracks.git_workflow.generator import apply_gold_merge, generate_fork_repo
+from stackbench.tracks.reso_pipeline.generator import generate_dataset
+from stackbench.tracks.reso_pipeline.orchestrator import REFERENCE_DIR, grade_workspace
 
 
 def test_code_loop_marks_length_truncation_and_empty_stop_non_clean(tmp_path: Path) -> None:
@@ -23,7 +29,7 @@ def test_code_loop_marks_length_truncation_and_empty_stop_non_clean(tmp_path: Pa
 
         return OpenAICompatClient(base_url="http://localhost:8000/v1", model="m", transport=httpx.MockTransport(_handler))
 
-    sb = CodingSandbox(tmp_path)
+    sb = CodingSandbox(tmp_path, sandbox_mode="seatbelt")
     try:
         res_len = run_code_loop(
             client=_make_client("length", "Let me gather remaining "),
@@ -60,7 +66,7 @@ def test_macos_sandbox_exec_blocks_repo_home_and_allows_workspace_pytest(tmp_pat
     (ws / "test_calc.py").write_text("from calc import add\ndef test_add(): assert add(2, 3) == 5\n", encoding="utf-8")
 
     repo_init = Path(__file__).resolve().parent.parent / "stackbench" / "__init__.py"
-    sb = CodingSandbox(ws, python_executable=sys.executable)
+    sb = CodingSandbox(ws, python_executable=sys.executable, sandbox_mode="seatbelt")
     try:
         ok_res = sb.run_command("python -m pytest -q && git init -q && git status -s")
         assert ok_res["exit_code"] == 0, ok_res
@@ -76,6 +82,72 @@ def test_macos_sandbox_exec_blocks_repo_home_and_allows_workspace_pytest(tmp_pat
         assert esc_home["exit_code"] != 0
     finally:
         sb.close()
+
+
+@pytest.mark.skipif(not docker_daemon_reachable(), reason="Docker daemon not reachable")
+def test_docker_sandbox_isolates_workspace_blocks_host_and_cleans_up(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "calc.py").write_text("def add(a, b): return a + b\n", encoding="utf-8")
+    (ws / "test_calc.py").write_text("from calc import add\ndef test_add(): assert add(2, 3) == 5\n", encoding="utf-8")
+
+    repo_init = Path(__file__).resolve().parent.parent / "stackbench" / "__init__.py"
+    sb = CodingSandbox(ws, sandbox_mode="docker")
+    assert sb.sandbox_mode == "docker"
+    cid: str | None = None
+    try:
+        ok_res = sb.run_command(
+            "python -m pytest -q && git init -q && git status -s && "
+            "python -c \"import fastapi, httpx; from zoneinfo import ZoneInfo; assert ZoneInfo('America/Los_Angeles')\""
+        )
+        assert ok_res["exit_code"] == 0, ok_res
+        cid = sb._container_id
+        assert cid is not None
+
+        esc_repo = sb.run_command(f"cat '{repo_init}'")
+        assert esc_repo["exit_code"] != 0
+        assert "SUITE_VERSION" not in esc_repo["stdout"]
+
+        esc_import = sb.run_command("python -c 'import stackbench'")
+        assert esc_import["exit_code"] != 0
+
+        esc_home = sb.run_command(f"ls '{Path.home()}'")
+        assert esc_home["exit_code"] != 0
+
+        esc_net = sb.run_command(
+            "python -c \"import urllib.request; urllib.request.urlopen('http://1.1.1.1', timeout=2)\""
+        )
+        assert esc_net["exit_code"] != 0
+    finally:
+        sb.close()
+
+    assert cid is not None
+    inspect_proc = subprocess.run(["docker", "inspect", cid], capture_output=True, text=True, check=False)
+    assert inspect_proc.returncode != 0
+
+
+@pytest.mark.skipif(not docker_daemon_reachable(), reason="Docker daemon not reachable")
+def test_docker_containerized_grading_git_workflow_and_reso_pipeline(tmp_path: Path) -> None:
+    repo = tmp_path / "relaykit"
+    refs = generate_fork_repo(repo)
+    apply_gold_merge(repo)
+    git_rep = grade_fork_merge_workspace(repo, refs, sandbox_mode="docker")
+    assert git_rep.returncode == 0 and git_rep.passed == 10 and git_rep.total == 10, (
+        f"git_workflow Docker grade failed: {git_rep.stdout}\n{git_rep.stderr}"
+    )
+
+    data_dir = tmp_path / "reso_data"
+    generate_dataset(data_dir, seed=42, n_properties=80)
+
+    m3_rep = grade_workspace(REFERENCE_DIR / "m3", [3], data_dir, sandbox_mode="docker")
+    assert m3_rep.returncode == 0 and m3_rep.passed == 10 and m3_rep.total == 10, (
+        f"reso M3 Docker grade failed: {m3_rep.stdout}\n{m3_rep.stderr}"
+    )
+
+    m6_rep = grade_workspace(REFERENCE_DIR / "m6", [6], data_dir, is_m6_auth=True, sandbox_mode="docker")
+    assert m6_rep.returncode == 0 and m6_rep.passed == 10 and m6_rep.total == 10, (
+        f"reso M6 Docker grade failed: {m6_rep.stdout}\n{m6_rep.stderr}"
+    )
 
 
 def test_compare_runs_warns_on_profile_mismatch() -> None:

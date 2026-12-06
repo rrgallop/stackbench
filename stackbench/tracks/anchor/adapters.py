@@ -17,6 +17,11 @@ from stackbench import TRACK_VERSIONS
 from stackbench.agents.code_loop import run_code_loop
 from stackbench.client import InfraError, OpenAICompatClient
 from stackbench.packs import RunContext
+from stackbench.sandbox import (
+    DEFAULT_SANDBOX_IMAGE,
+    docker_cp_dir_to_container,
+    resolve_sandbox_mode,
+)
 from stackbench.schema import CaseResult
 
 POLYGLOT_REPO_URL = "https://github.com/Aider-AI/polyglot-benchmark.git"
@@ -343,7 +348,64 @@ def _read_exercise_instructions(exercise_dir: Path) -> str:
     return "\n\n".join(parts) if parts else f"Complete the {exercise_dir.name} exercise so all unit tests pass."
 
 
-def run_language_tests(workspace: Path, language: str, *, timeout_s: int = 120) -> tuple[bool, str]:
+def run_language_tests(
+    workspace: Path,
+    language: str,
+    *,
+    timeout_s: int = 120,
+    sandbox_mode: str = "auto",
+    docker_image: str = DEFAULT_SANDBOX_IMAGE,
+) -> tuple[bool, str]:
+    if language == "python" and resolve_sandbox_mode(sandbox_mode, image=docker_image) == "docker":
+        create_proc = subprocess.run(
+            [
+                "docker",
+                "create",
+                "--network=none",
+                "--pids-limit=256",
+                "--memory=2g",
+                "--cpus=2",
+                "-w",
+                "/workspace",
+                "-e",
+                "PYTHONDONTWRITEBYTECODE=1",
+                "-e",
+                "HOME=/tmp",
+                docker_image,
+                "python",
+                "-m",
+                "pytest",
+                "-o",
+                "markers=task",
+                "-p",
+                "no:cacheprovider",
+                "-q",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if create_proc.returncode != 0 or not create_proc.stdout.strip():
+            return False, f"docker_create_failed:{create_proc.stderr.strip()}"
+        cid = create_proc.stdout.strip()
+        try:
+            docker_cp_dir_to_container(workspace, cid, "/workspace", exclude_names={"__pycache__", ".pytest_cache"})
+            proc = subprocess.run(
+                ["docker", "start", "-a", cid],
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return False, f"test_timeout_after_{timeout_s}s"
+        except (OSError, RuntimeError) as exc:
+            return False, f"test_exec_error:{exc}"
+        finally:
+            subprocess.run(["docker", "rm", "-f", cid], capture_output=True, check=False)
+        combined = (proc.stdout + "\n" + proc.stderr).strip()
+        return proc.returncode == 0, combined[-4000:]
+
     env = dict(os.environ)
     env["HTTP_PROXY"] = "http://127.0.0.1:0"
     env["HTTPS_PROXY"] = "http://127.0.0.1:0"
@@ -420,6 +482,7 @@ def run_polyglot_exercise(
     seed: int | None = None,
     extra_body: dict[str, Any] | None = None,
     test_timeout_s: int = 120,
+    sandbox_mode: str = "auto",
 ) -> PolyglotExerciseOutcome:
     with tempfile.TemporaryDirectory(prefix=f"polyglot_{language}_{slug}_") as tmp_root:
         ws = Path(tmp_root) / slug
@@ -478,7 +541,9 @@ def run_polyglot_exercise(
             edit_attempts += att
             edit_errors += errs
 
-            passed, test_out = run_language_tests(ws, language, timeout_s=test_timeout_s)
+            passed, test_out = run_language_tests(
+                ws, language, timeout_s=test_timeout_s, sandbox_mode=sandbox_mode
+            )
             if passed:
                 return PolyglotExerciseOutcome(
                     language=language,
@@ -637,6 +702,7 @@ class AiderPolyglotAnchorCase:
                     temperature=ctx.temperature,
                     seed=ctx.seed,
                     extra_body=ctx.extra.get("extra_body"),
+                    sandbox_mode=str(ctx.extra.get("sandbox", "auto")),
                 )
             except InfraError as exc:
                 return CaseResult(
