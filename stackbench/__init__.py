@@ -8,7 +8,7 @@ TRACK_VERSIONS: dict[str, str] = {
     "longctx": "3.0.0",
     "structured": "2.0.0",
     "vision": "2.0.0",
-    "anchor": "1.0.0",
+    "anchor": "2.0.0",
 }
 
 __all__ = ["SUITE_VERSION", "TRACK_VERSIONS"]
