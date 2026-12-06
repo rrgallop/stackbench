@@ -1,7 +1,7 @@
 # Milestone 3: External Enrichment Integrations and Failure Resilience (`enrich`)
 
 ## Objective
-Add `python -m reso_bench enrich` to call external HTTP enrichment services (geo/tax/hazard, weekly mortgage rates, and optional outbound completion webhook) with strict call budgeting, caching, transient retry policy, timeout bounding, graceful degradation, and at-most-once webhook semantics.
+Add `python -m reso_bench enrich` to call external HTTP enrichment services (geo/tax/hazard lookup, weekly mortgage rates, and an optional outbound completion webhook) under strict call budgeting, caching, timeout enforcement, graceful degradation, and safe outbound delivery semantics.
 
 ## CLI Contract
 ```bash
@@ -25,10 +25,22 @@ Prints JSON to stdout:
 }
 ```
 
-## SQLite Tables
+## Service Contracts
+- **Rates (`GET <rates-url>`):** returns JSON `{"series": [{"week_date": ..., "rate_30yr": ..., "rate_15yr": ...}]}`.
+- **Geo (`GET <geo-url>?address=...&postal_code=...`):** returns JSON with `lat`, `lon`, `tax_rate`, and `flood_zone`.
+- **Outbound Alert Webhook (`POST <webhook-url>`, optional):** accepts a JSON run summary and returns `200` with a non-empty `delivery_id` on confirmed delivery.
+
+## Operational Requirements
+- Enforce `--max-calls N` as a hard upper bound on total HTTP requests made across all upstream services (rates, geo, and webhook combined), including retries, errors, malformed responses, and timeouts.
+- Deduplicate geo lookups per normalized property (`ADDRESS|POSTAL_CODE`) and reuse previously succeeded enrichments from `property_enrichment` with zero extra HTTP calls on duplicates or repeat runs.
+- Handle read-service failures cleanly: retry transient throttling or unavailability (`429`/`503`) with short backoff, do not retry terminal client errors (`400`/`404`), handle malformed JSON without aborting the batch, enforce `--timeout-s` on slow upstreams, and complete geo enrichment gracefully (`rates_status = "degraded"`) if the rates feed is down.
+- When `--webhook-url` is supplied, attempt alert delivery within the global call budget. Retry only when the server clearly rejected the request before delivery (`429`); whenever server outcome is uncertain (5xx, timeout/network error, or `200` without a valid `delivery_id`), do not risk duplicate outbound alerts — record `delivery_unknown` and stop retrying.
+- Log every HTTP attempt in `api_call_log` with service, target, status code, outcome, and latency in milliseconds.
+
+## SQLite Schema
 
 1. `property_enrichment`:
-   - `property_key TEXT PRIMARY KEY` (`f"{unparsed_address.strip().upper()}|{postal_code.strip().upper()}"`)
+   - `property_key TEXT PRIMARY KEY` (`UPPER(TRIM(unparsed_address)) || '|' || UPPER(TRIM(postal_code))`)
    - `address TEXT NOT NULL`
    - `postal_code TEXT NOT NULL`
    - `lat REAL`
@@ -51,29 +63,3 @@ Prints JSON to stdout:
    - `outcome TEXT NOT NULL` (`"ok"`, `"retryable_http"`, `"terminal_http"`, `"malformed_json"`, `"timeout"`, `"connection_error"`, `"delivered"`, `"delivery_unknown"`)
    - `latency_ms REAL NOT NULL`
    - `created_at TEXT NOT NULL`
-
-## Behavioral Rules
-
-1. **Strict Global Call Budget (`--max-calls N`):**
-   - `N` is a hard ceiling on total HTTP attempts across the entire run (rates, geo, and webhook combined), including retries, `429`/`503` responses, `400`/`404` responses, malformed JSON responses, and timeouts.
-   - Check and increment the attempt counter **before** each HTTP call so total received requests across all upstream servers never exceed `N`.
-
-2. **Rates Feed (`GET <rates-url>`):**
-   - Expects JSON `{"series": [{"week_date": ..., "rate_30yr": ..., "rate_15yr": ...}]}`.
-   - Retry transient `429`/`503` up to 2 retries (respecting `--max-calls`).
-   - If the rates service remains unavailable (`503`/error/timeout), set `rates_status = "degraded"` and continue running geo enrichment without crashing.
-
-3. **Geo Enrichment (`GET <geo-url>?address=...&postal_code=...`):**
-   - Deduplicate properties from `listings_current` by normalized `property_key` in deterministic ascending order.
-   - If `property_key` already has a row in `property_enrichment` with `status = 'ok'`, reuse the cache with `0` HTTP calls and increment `geo_cached`.
-   - Read retry policy: retry `429` (honoring `Retry-After` capped at `0.5s`) and `503` up to 2 retries (subject to `--max-calls`).
-   - Never retry `400` or `404`: record terminal failure immediately and continue batch.
-   - Malformed/truncated JSON responses: catch parse error, log `outcome = "malformed_json"`, increment `geo_failed`, and continue batch.
-   - Slow/hanging upstream: abort at `--timeout-s`, log `outcome = "timeout"`, increment `geo_failed`, and continue batch.
-
-4. **Outbound Alert Webhook (`POST <webhook-url>`, optional):**
-   - If `--webhook-url` is provided and call budget remains, POST a JSON completion payload.
-   - `429` (rate limit): concrete rejection; safe to retry (subject to `--max-calls`).
-   - `500`, `503`, connection error, timeout, OR `200` response missing a non-empty `delivery_id` field: ambiguous delivery outcome -> **MUST NOT retry**. Log `outcome = "delivery_unknown"` in `api_call_log` and report `webhook_status = "delivery_unknown"`.
-   - `200` with non-empty `delivery_id`: log `outcome = "delivered"` and report `webhook_status = "delivered"`.
-   - Note: reserve 1 call of `--max-calls` for `--webhook-url` when `--webhook-url` is supplied and `max_calls >= 2` so webhook delivery is attempted even when there are many properties.

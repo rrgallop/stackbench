@@ -145,12 +145,15 @@ def run_benchmark(
     infra_errors = 0
 
     def _run_one(job: JobSpec) -> CaseResult:
+        job_extra = dict(extra or {})
+        job_extra.setdefault("run_dir", str(out_dir))
+        job_extra.setdefault("transcripts_dir", str(out_dir / "transcripts"))
         ctx = RunContext(
             repeat=job.repeat,
             seed=job.seed,
             temperature=temperature,
             profile=profile,
-            extra=dict(extra or {}),
+            extra=job_extra,
         )
         try:
             result = job.case.run(client, ctx)

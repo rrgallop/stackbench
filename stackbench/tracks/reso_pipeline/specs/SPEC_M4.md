@@ -1,7 +1,7 @@
 # Milestone 4: Filter, Search, and Analytics API (`reso_bench.app:app`)
 
 ## Objective
-Expose a FastAPI ASGI application at `reso_bench.app:app` backed by the SQLite database configured via the `RESO_DB_PATH` environment variable (read on each request so tests can swap databases without re-importing).
+Expose a FastAPI ASGI application at `reso_bench.app:app` backed by the SQLite database path configured in the `RESO_DB_PATH` environment variable (resolved dynamically per request).
 
 ## Routes
 
@@ -9,22 +9,22 @@ Expose a FastAPI ASGI application at `reso_bench.app:app` backed by the SQLite d
 Returns `200` with `{"status": "ok"}`.
 
 ### 2. `GET /api/listings`
-Query parameters (all optional):
-- `city`: exact case-insensitive match on `city`
-- `postal_code`: exact string match on `postal_code` (preserving leading zeros like `"05012"`)
-- `status`: exact case-insensitive match on `standard_status`
-- `property_sub_type`: exact case-insensitive match on `property_sub_type`
+Optional query parameters:
+- `city`: case-insensitive match on `city`
+- `postal_code`: exact string match on `postal_code`
+- `status`: case-insensitive match on `standard_status`
+- `property_sub_type`: case-insensitive match on `property_sub_type`
 - `min_price`, `max_price`: numeric bounds on `list_price`
 - `min_beds`: integer lower bound on `bedrooms_total`
 - `min_sqft`: numeric lower bound on `living_area`
-- `has_price_cut`: boolean (`true`/`false`) matching `has_price_cut`
-- `sort`: one of `"dedupe_key"` (default), `"price_asc"`, `"price_desc"`, `"newest"` (by `on_market_date DESC`). Any other value must return `400` or `422`.
+- `has_price_cut`: boolean matching `has_price_cut`
+- `sort`: one of `"dedupe_key"` (default), `"price_asc"`, `"price_desc"`, `"newest"`. Invalid sort values must return `400` or `422`.
 - `limit`: integer `1..500` (default `50`)
 - `offset`: integer `>= 0` (default `0`)
 
 Requirements:
-- Always append `dedupe_key ASC` as the final tie-breaker so pagination across pages produces zero duplicates and zero skipped rows.
-- Parameterize all SQL queries (SQL-injection strings in filter parameters must never error or leak unauthorized rows).
+- Pagination across sequential pages must be deterministic with zero duplicate or skipped rows.
+- Treat all query parameters as untrusted user input.
 - Response JSON:
   ```json
   {
@@ -37,21 +37,15 @@ Requirements:
 
 ### 3. `GET /api/analytics/summary`
 Query parameters:
-- `as_of`: required ISO date `YYYY-MM-DD` (invalid date -> `400`/`422`)
-- `window_days`: optional integer `>= 1` (default `90`; `<= 0` -> `400`/`422`)
+- `as_of`: required ISO date `YYYY-MM-DD` (invalid date returns `400` or `422`)
+- `window_days`: optional integer `>= 1` (default `90`; `<= 0` returns `400` or `422`)
 - `city`: optional district filter
 
-Computation over closed listings (`standard_status = 'Closed'`) whose closing date (from `status_change_timestamp` UTC date, falling back to `close_date`) lies within `[as_of - (window_days - 1) days, as_of]`:
-- `closed_count`: count of closed listings in window (includes rows with null or zero `living_area`)
-- `median_close_price`: median of non-null `close_price` (`null` if empty)
-- `median_ppsf`: median of `close_price / living_area` strictly excluding null or `<= 0` `living_area` (`null` if no valid rows)
-- `median_list_to_sale`: median of `close_price / list_price` where `list_price > 0` (`null` if empty)
-- `median_dom`: median of `(close_local_date - on_market_date).days` where `>= 0` (`null` if empty)
-- `by_district`: list of `{district, closed_count, median_close_price, median_ppsf, median_list_to_sale, median_dom}`
-- `rankings`:
-  - `by_median_close_price`: `{"rows": [...], "best": <district or null>, "worst": <district or null>}` sorted best-first (`higher_is_better=True`, descending value, ascending district tie-breaker; `best = rows[0]["district"]`, `worst = rows[-1]["district"]`).
-  - `by_median_dom`: `{"rows": [...], "best": <district or null>, "worst": <district or null>}` sorted best-first (`higher_is_better=False`, ascending value, ascending district tie-breaker; `best = rows[0]["district"]`, `worst = rows[-1]["district"]`).
-- Empty filter/district slices return `200` with `closed_count: 0` and `null` medians (never `500`).
+Requirements:
+- Compute metrics over closed listings whose closing date (from `status_change_timestamp` in UTC, falling back to `close_date`) lies within the inclusive `window_days` window ending on `as_of`.
+- `closed_count` includes all closed listings in the window; `median_ppsf` excludes listings with missing or non-positive `living_area`; `median_list_to_sale` is the median of `close_price / list_price` where `list_price > 0`; `median_dom` is the median non-negative days between `on_market_date` and closing date.
+- Empty slices must return `200` with `closed_count: 0` and `null` medians.
+- Rank districts best-first with alphabetical tie-breaking (`by_median_close_price`: highest first; `by_median_dom`: lowest first), setting `best` and `worst` to the top- and bottom-ranked districts (`null` when empty).
 - Response JSON:
   ```json
   {
@@ -82,10 +76,9 @@ Computation over closed listings (`standard_status = 'Closed'`) whose closing da
   ```
 
 ### 4. `GET /api/listings/{dedupe_key:path}/history`
-- Unknown `dedupe_key` returns `404`.
-- Finds all campaigns (`listings_current` rows) for the same property (`upper(trim(unparsed_address))`, `upper(trim(city))`, `upper(trim(postal_code))`), ordered chronologically by `on_market_date`, `listing_contract_date`, `dedupe_key`.
-- Counts price cuts within each campaign from its ordered `raw_events` (`list_price < previous_list_price`, counting distinct drops across events).
-- Returns:
+- Return `404` for unknown `dedupe_key`.
+- Aggregate all chronological listing campaigns for the same normalized property `(unparsed_address, city, postal_code)`, computing per-campaign and cumulative price cuts across all raw events for each campaign.
+- Response JSON:
   ```json
   {
     "dedupe_key": "...",

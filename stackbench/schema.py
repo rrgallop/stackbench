@@ -177,6 +177,9 @@ class CaseResult:
     edit_apply_errors: int = 0
     edit_apply_attempts: int = 0
     steps: int = 1
+    stop_reason: str = "completed"
+    completed_cleanly: bool = True
+    transcript_path: str | None = None
     telemetry: dict[str, Any] = field(default_factory=dict)
     details: dict[str, Any] = field(default_factory=dict)
     error: str | None = None

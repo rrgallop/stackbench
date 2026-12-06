@@ -106,6 +106,11 @@ def _summarize_group(records: list[dict[str, Any]]) -> dict[str, Any]:
     )
     checks_passed = sum(int(r.get("checks_passed", 0)) for r in scored)
     checks_total = sum(int(r.get("checks_total", 0)) for r in scored)
+    checks_pass_rate = (checks_passed / checks_total) if checks_total > 0 else 0.0
+    clean_completions = sum(
+        1 for r in scored if bool(r.get("completed_cleanly", r.get("stop_reason", "completed") == "completed"))
+    )
+    clean_completion_rate = (clean_completions / total_scored) if total_scored > 0 else 0.0
     edit_errors = sum(int(r.get("edit_apply_errors", 0)) for r in scored)
     edit_attempts = sum(int(r.get("edit_apply_attempts", 0)) for r in scored)
     edit_apply_error_rate = (edit_errors / edit_attempts) if edit_attempts > 0 else 0.0
@@ -153,6 +158,9 @@ def _summarize_group(records: list[dict[str, Any]]) -> dict[str, Any]:
         "mean_score": mean_score,
         "checks_passed": checks_passed,
         "checks_total": checks_total,
+        "checks_pass_rate": checks_pass_rate,
+        "clean_completions": clean_completions,
+        "clean_completion_rate": clean_completion_rate,
         "median_ttft_s": _median_or_none(ttfts),
         "median_decode_tok_s": _median_or_none(decode_rates),
         "total_prompt_tokens": total_prompt,
@@ -240,9 +248,9 @@ def format_comparison_markdown(comp: dict[str, Any]) -> str:
         lines.append("")
 
     lines.append(
-        "| Track | A Pass (95% CI) | B Pass (95% CI) | Delta | Fisher p | A tok/s | B tok/s | A Reason % | B Reason % |"
+        "| Track | A Pass (95% CI) | B Pass (95% CI) | A Checks | B Checks | Delta | Fisher p | A tok/s | B tok/s | A Reason % | B Reason % |"
     )
-    lines.append("|---|---|---|---|---|---|---|---|---|")
+    lines.append("|---|---|---|---|---|---|---|---|---|---|---|")
 
     rows = [("overall", comp["overall"])] + list(comp["tracks"].items())
     for name, row in rows:
@@ -250,6 +258,8 @@ def format_comparison_markdown(comp: dict[str, Any]) -> str:
         gb = row["b"]
         a_str = _fmt_rate_ci(ga)
         b_str = _fmt_rate_ci(gb)
+        a_chk = f"{ga.get('checks_passed', 0)}/{ga.get('checks_total', 0)}"
+        b_chk = f"{gb.get('checks_passed', 0)}/{gb.get('checks_total', 0)}"
         delta_pp = row["pass_rate_delta"] * 100.0
         delta_str = f"{delta_pp:+.1f} pp"
         p_str = f"{row['fisher_p_value']:.4f}"
@@ -258,7 +268,7 @@ def format_comparison_markdown(comp: dict[str, Any]) -> str:
         a_rr = f"{ga.get('reasoning_token_ratio', 0.0) * 100.0:.1f}%"
         b_rr = f"{gb.get('reasoning_token_ratio', 0.0) * 100.0:.1f}%"
         lines.append(
-            f"| {name} | {a_str} | {b_str} | {delta_str} | {p_str} | {a_tps} | {b_tps} | {a_rr} | {b_rr} |"
+            f"| {name} | {a_str} | {b_str} | {a_chk} | {b_chk} | {delta_str} | {p_str} | {a_tps} | {b_tps} | {a_rr} | {b_rr} |"
         )
     return "\n".join(lines) + "\n"
 

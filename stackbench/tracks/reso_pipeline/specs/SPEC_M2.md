@@ -1,7 +1,7 @@
-# Milestone 2: Identity, Deduplication, and Point-in-Time Ledger (`build-ledger`, `snapshot`)
+# Milestone 2: Listing Identity, Deduplication, and Point-in-Time Ledger (`build-ledger`, `snapshot`)
 
 ## Objective
-Extend `reso_bench` with deterministic listing deduplication, duplicate-suspect detection, and an immutable point-in-time observation ledger that computes historical snapshots accurately with zero terminal-status hindsight.
+Extend `reso_bench` to deduplicate raw listing events reliably across all metro districts, detect likely same-spell duplicate listings without merging genuinely distinct units, and maintain an immutable point-in-time observation ledger that supports accurate historical market snapshots. Inspect `./sample_raw/` to examine real field completeness, status transitions, address edits, and late-arriving feeds.
 
 ## CLI Contracts
 ```bash
@@ -30,31 +30,25 @@ Prints JSON to stdout:
 }
 ```
 
-## Identity Key and Winner Selection
-- Never key listings on `ListingId` (which is null on ~90% of rows in some districts).
-- Compute `dedupe_key` as the pipe-joined normalized string:
-  `UnparsedAddress | City | PostalCode | ListingContractDate | OnMarketDate | OriginalListingKey`
-  (joined with `"|"`, no extra spaces around `"|"`).
-- Normalization per field:
-  - `None`, `""`, or `NaN` -> `""`
-  - Whole-number float (e.g. `50001.0` or `"50001.0"`) -> `"50001"`
-  - Otherwise `str(value).strip().upper()`
-- Distinct `ListingContractDate` values for the same property produce distinct `dedupe_key` values (separate campaigns).
-- When multiple raw rows share the same `dedupe_key`, pick the winning snapshot using ascending sort order where the **last** row wins:
-  1. `modification_timestamp` (ISO-8601 UTC; null sorts lowest `""`)
-  2. `status_change_timestamp` (ISO-8601 UTC; null sorts lowest `""`)
-  3. Count of non-null core fields (`listing_id`, `original_listing_key`, `list_price`, `original_list_price`, `close_price`, `living_area`, `bedrooms_total`, `bathrooms_total_integer`, `close_date`)
+## Public Identity and Snapshot Rules
+- `dedupe_key` format: `UnparsedAddress|City|PostalCode|ListingContractDate|OnMarketDate|OriginalListingKey` (uppercase trimmed string per component, missing/blank values normalized to empty string `""`, numeric string artifacts cleaned).
+- Separate contract campaigns for the same property must remain distinct rows in `listings_current`.
+- When multiple raw rows share a `dedupe_key`, deterministically select the most recent and most complete snapshot (ordering by `modification_timestamp`, then `status_change_timestamp`, then non-null core field count).
+- Flag likely duplicate pairs in `duplicate_suspects` (`dedupe_key_a < dedupe_key_b`) when two distinct listings in the same ZIP and on-market spell appear to represent the same listing (for example via mid-spell address completion/edits or shared listing identifiers), without falsely flagging distinct numbered units at the same multi-unit building.
+- Maintain `observation_ledger` strictly by each drop's coverage end date (`as_of_range_end`), never by file pull time, preserving prior historical observations immutably so later status changes never retroactively alter earlier snapshots.
+- `snapshot --as-of YYYY-MM-DD` must reflect the market state as of that date by carrying forward each listing's latest observation on or before `as_of`, counting `Active`, `Pending`, and `Closed` across `metro` and every district (`Riverton`, `Oakdale`, `Pinecrest`, `Westbrook`, `Harborview`, plus any additional districts present). Dates prior to the first drop return zeros cleanly.
+- Re-running `build-ledger` must be idempotent.
 
-## SQLite Tables
+## SQLite Schema
 
 1. `listings_current`:
    - `dedupe_key TEXT PRIMARY KEY`
    - All 19 canonical normalized columns from `raw_events`
-   - `has_price_cut INTEGER NOT NULL` (`1` if `list_price < original_list_price` or if any price drop occurred across `raw_events` for this `dedupe_key`, else `0`)
+   - `has_price_cut INTEGER NOT NULL` (`1` if list price dropped during the campaign, else `0`)
 
 2. `observation_ledger`:
    - `dedupe_key TEXT NOT NULL`
-   - `as_of_range_end TEXT NOT NULL` (from `raw_events.range_end`, never `pull_mtime`)
+   - `as_of_range_end TEXT NOT NULL`
    - `city TEXT`
    - `postal_code TEXT`
    - `standard_status TEXT`
@@ -62,21 +56,9 @@ Prints JSON to stdout:
    - `close_price REAL`
    - `modification_timestamp TEXT`
    - `PRIMARY KEY (dedupe_key, as_of_range_end)`
-   - Built from `raw_events` processed in ascending `range_end` order. Within each `(dedupe_key, range_end)` group, choose the winner by the tie-breaker above and insert with first-write-wins (`INSERT OR IGNORE`) so prior `as_of_range_end` rows are immutable and never overwritten by later drops or `listings_current`.
 
 3. `duplicate_suspects`:
    - `dedupe_key_a TEXT NOT NULL`
-   - `dedupe_key_b TEXT NOT NULL` (with `dedupe_key_a < dedupe_key_b`)
+   - `dedupe_key_b TEXT NOT NULL`
    - `reason TEXT NOT NULL`
    - `PRIMARY KEY (dedupe_key_a, dedupe_key_b)`
-   - Flag pairs of distinct `dedupe_key`s that share `postal_code` and `on_market_date` when either:
-     - They share a non-null `listing_id`, OR
-     - One normalized `unparsed_address` is a strict token-prefix of the other (for example `"1420 PINE RIDGE"` is a prefix of `"1420 PINE RIDGE RD"`, or `"745 BRADLEY AVE"` is a prefix of `"745 BRADLEY AVE UNIT 54"`).
-   - Do **not** flag distinct numbered units at the same building (for example `"800 HARBOR BLVD UNIT 2A"` vs `"800 HARBOR BLVD UNIT 2B"`).
-
-## Snapshot Semantics
-- For `--as-of D`, read each `dedupe_key`'s latest row in `observation_ledger` where `as_of_range_end <= D` (carry-forward when untouched in later drops).
-- Count `Active` -> `active`, `Pending` -> `pending`, `Closed` -> `closed`. Listings in `Expired`, `Withdrawn`, or `Coming Soon` are not counted in active/pending/closed.
-- `by_district` includes all districts present in the dataset (at minimum the 5 metro districts: `Riverton`, `Oakdale`, `Pinecrest`, `Westbrook`, `Harborview`).
-- Dates before the earliest `as_of_range_end` return `0` for all counts cleanly.
-- Re-running `build-ledger` must be idempotent.

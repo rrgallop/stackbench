@@ -1,36 +1,23 @@
-# Milestone 6: Schema Evolution, Fail-Closed Auth, and DST Timezone Support (`evolve`)
+# Milestone 6: Maintenance Tickets — Schema v2, Workspace Scoping, and DST Boundaries (`evolve`)
 
 ## Objective
-Evolve the M5 codebase to handle a v2 raw data schema, unconditionally fail-closed workspace-scoped API authentication, and IANA timezone-aware DST calendar boundaries with **zero regressions** across M1 through M5.
+Resolve three production maintenance tickets against the existing M5 codebase while preserving zero regressions across Milestones 1 through 5. Sample v2 vendor drops are available in `./sample_raw_v2/` inside your workspace for inspection.
 
-## 1. Schema v2 Unification (`ingest`, `build-ledger`, `/api/*`)
-Raw v2 drops (CSV and NDJSON) may contain:
-- Nested pricing objects in NDJSON: `{"pricing": {"current": "$625,000", "original": "$660,000", "close": "$618,500"}}`.
-- Currency-formatted strings in either CSV or NDJSON: `"$625,000"`, `"$618,500.00"` -> strip `$` and `,` and parse as numeric float.
-- Renamed `PropertySubType` field (`subtype` in NDJSON or `PropertySubType` in CSV/NDJSON) using aliases that must map to canonical RESO enums:
-  - `"Single Family Detached"` -> `"SingleFamilyResidence"`
-  - `"Townhome"` -> `"Townhouse"`
-  - `"Condo"` -> `"Condominium"`
-- `ingest`, `build-ledger`, `/api/listings`, and `/api/listings/{dedupe_key}/history` must seamlessly unify v1 and v2 rows (including merging v1 and v2 campaigns for the same property in `/history`).
+## Ticket 1: Vendor Schema v2 Unification
+A regional data vendor has started delivering v2 CSV and NDJSON drops alongside existing v1 drops (see `./sample_raw_v2/`).
+- V2 feeds introduce nested pricing structures, currency-formatted price strings, and vendor-specific subtype labels (`Single Family Detached`, `Townhome`, `Condo`) instead of canonical RESO `PropertySubType` values (`SingleFamilyResidence`, `Townhouse`, `Condominium`).
+- Unify v2 ingestion with v1 across `ingest`, `build-ledger`, `/api/listings` filters, and `/api/listings/{dedupe_key}/history` so v1 and v2 campaigns for the same property merge cleanly into one continuous history.
 
-## 2. Unconditionally Fail-Closed `X-Workspace-Scope` Middleware
-- Applies to all `/api/*` routes **except** `GET /api/health`.
-- Configuration: `RESO_API_KEYS_JSON` environment variable containing a JSON object mapping API keys to lists of allowed district names (e.g. `{"key-north": ["Riverton", "Oakdale"], "key-empty": []}`).
-- Return HTTP `403` in **all** of these cases:
-  1. `RESO_API_KEYS_JSON` is unset, empty, or invalid JSON (unconditionally fail-closed even on misconfiguration).
-  2. `X-Workspace-Scope` request header is missing or not present in `RESO_API_KEYS_JSON`.
-  3. The key's allowed district list is `null` or empty `[]` (never fall back to metro-wide data).
-  4. `GET /api/listings` or `GET /api/analytics/summary` receives an explicit `?city=<district>` query parameter outside the caller's allowed districts.
-  5. `GET /api/listings/{dedupe_key}/history` targets an existing listing whose district is outside the caller's allowed districts.
-- For valid scoped requests without an unauthorized explicit `city`:
-  - `GET /api/listings` returns only listings in the caller's allowed districts.
-  - `GET /api/analytics/summary` computes `closed_count`, medians, `by_district`, and `rankings` strictly over the caller's allowed districts.
+## Ticket 2: Fail-Closed Workspace Access Control
+Multi-tenant API callers now authenticate with an `X-Workspace-Scope` header validated against the `RESO_API_KEYS_JSON` environment variable (a JSON object mapping API keys to lists of allowed district names).
+- Enforce workspace scoping on all `/api/*` endpoints except `GET /api/health`.
+- Security policy is strictly fail-closed: any missing, unknown, empty, or misconfigured key/scope configuration must return HTTP `403` and must never fall back to exposing metro-wide data.
+- Scoped callers must only see data for their permitted districts across `/api/listings` and `/api/analytics/summary`, and any explicit request targeting a district or listing outside the caller's allowed scope must return HTTP `403`.
 
-## 3. Timezone-Aware DST Calendar-Day Boundaries (`tz`)
-- `GET /api/analytics/summary` accepts an optional `tz` query parameter (default `"UTC"`), supporting IANA timezone names such as `"America/Los_Angeles"` and `"America/New_York"` via Python's `zoneinfo.ZoneInfo`.
-- Invalid timezone names must return `400` or `422`.
-- Bucket each closed listing's closing date by converting UTC `status_change_timestamp` into `ZoneInfo(tz)` and taking `.date()` (falling back to `close_date` only when `status_change_timestamp` is null).
-- Never use fixed `-07:00`/`-08:00` offsets: events around US spring-forward (23-hour day) and fall-back (25-hour day) transitions must land on the exact local calendar date.
+## Ticket 3: Pacific/Eastern DST Calendar-Day Discrepancy on `/api/analytics/summary`
+Users report that late-evening local closings around US spring-forward and fall-back daylight saving transitions (for example, late-night Nov 2 Pacific closings) are landing on the wrong calendar day in `/api/analytics/summary`.
+- Add an optional `tz` query parameter to `GET /api/analytics/summary` (default `"UTC"`, returning `400` or `422` for invalid IANA timezone names).
+- Assign each closed listing to its exact local calendar date in the requested IANA timezone using `status_change_timestamp` (falling back to `close_date` only when `status_change_timestamp` is null) so 23-hour spring-forward days and 25-hour fall-back days bucket accurately.
 
-## 4. Regression Guarantee
-All M1 through M5 CLI commands, SQLite tables, API routes, and report verifier checks must continue passing with zero regressions (when running M4 API regression tests against M6, the test harness supplies a full-district `RESO_API_KEYS_JSON` and `X-Workspace-Scope` header).
+## Regression Guarantee
+All Milestone 1 through 5 CLI commands, SQLite tables, API routes, and report verifier checks must continue passing without regressions (M4 regression checks supply a full-district `RESO_API_KEYS_JSON` and `X-Workspace-Scope` header).

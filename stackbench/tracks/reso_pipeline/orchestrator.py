@@ -36,9 +36,10 @@ _M6_TEST_API_KEYS = json.dumps(
 
 SYSTEM_PROMPT = (
     "You are an engineer implementing the `reso_bench` Python package in the current workspace. "
-    "Read the specification carefully, write clean code using the provided workspace tools, "
-    "and verify your implementation with `run_command` before finishing. "
-    "Do not rely on external network access. Keep changes strictly inside the workspace."
+    "Read the specification and inspect any sample data provided in the workspace, implement the "
+    "required CLI/API functionality cleanly using the workspace tools, verify your work with "
+    "`run_command`, and stop with a concise final summary once your implementation is complete. "
+    "Do not rely on external network access. Keep all changes strictly inside the workspace."
 )
 
 
@@ -144,7 +145,6 @@ def validate_reso_pipeline(*, n_properties: int = 250) -> tuple[bool, list[str]]
             prev_ws = empty_ws if k == 1 else (REFERENCE_DIR / f"m{k - 1}")
             curr_ws = REFERENCE_DIR / f"m{k}"
 
-            # 1. Predecessor MUST FAIL test_m{k}.py (FAIL_TO_PASS).
             fail_rep = grade_workspace(prev_ws, [k], d1, is_m6_auth=(k == 6))
             if fail_rep.returncode == 0 and fail_rep.total > 0 and fail_rep.passed == fail_rep.total:
                 messages.append(
@@ -152,7 +152,6 @@ def validate_reso_pipeline(*, n_properties: int = 250) -> tuple[bool, list[str]]
                 )
                 return False, messages
 
-            # 2. Current reference checkpoint MUST PASS 100% of test_m1..test_m{k}.py.
             milestones_up_to_k = list(range(1, k + 1))
             pass_rep = grade_workspace(curr_ws, milestones_up_to_k, d1, is_m6_auth=(k == 6))
             expected_checks = 10 * k
@@ -171,12 +170,31 @@ def _milestone_prompt(milestone: int, workspace_has_prior: bool) -> str:
     preamble = (
         "Existing workspace code from previous milestones is already present. Inspect it before editing.\n\n"
         if workspace_has_prior
-        else "Start from an empty workspace and create the `reso_bench` package.\n\n"
+        else "Start from the empty workspace and create the `reso_bench` package.\n\n"
     )
     return f"{preamble}{spec_text}"
 
 
-def _prepare_workspace(dest: Path, seed_checkpoint: Path | None) -> None:
+def seed_workspace_samples(dest: Path, *, include_v1: bool, include_v2: bool) -> None:
+    """Place a small distinct-seed messy sample drop (never truth.json) in workspace for inspection."""
+    if not include_v1 and not include_v2:
+        return
+    with tempfile.TemporaryDirectory(prefix="reso_sample_") as tmp_s:
+        sroot = Path(tmp_s)
+        generate_dataset(sroot, seed=99, n_properties=40)
+        if include_v1 and not (dest / "sample_raw").exists():
+            shutil.copytree(sroot / "raw", dest / "sample_raw")
+        if include_v2 and not (dest / "sample_raw_v2").exists():
+            shutil.copytree(sroot / "raw_v2", dest / "sample_raw_v2")
+
+
+def _prepare_workspace(
+    dest: Path,
+    seed_checkpoint: Path | None,
+    *,
+    include_sample_v1: bool = False,
+    include_sample_v2: bool = False,
+) -> None:
     dest.mkdir(parents=True, exist_ok=True)
     if seed_checkpoint is not None and seed_checkpoint.is_dir():
         for item in seed_checkpoint.iterdir():
@@ -185,14 +203,29 @@ def _prepare_workspace(dest: Path, seed_checkpoint: Path | None) -> None:
                 shutil.copytree(item, target)
             else:
                 shutil.copy2(item, target)
+    seed_workspace_samples(dest, include_v1=include_sample_v1, include_v2=include_sample_v2)
     subprocess.run(["git", "init", "-q"], cwd=str(dest), check=False)
+
+
+def _resolve_transcript_paths(
+    ctx: RunContext, case_id: str
+) -> tuple[Path | None, str | None]:
+    tdir_raw = ctx.extra.get("transcripts_dir")
+    if not tdir_raw:
+        return None, None
+    tdir = Path(str(tdir_raw))
+    fname = f"{case_id}_r{ctx.repeat}.jsonl"
+    abs_path = tdir / fname
+    if abs_path.exists():
+        abs_path.unlink()
+    return abs_path, f"transcripts/{fname}"
 
 
 @dataclass
 class ResoIsolatedMilestoneCase:
     milestone: int
-    max_steps: int = 40
-    wall_timeout_s: float = 1800.0
+    max_steps: int = 120
+    wall_timeout_s: float = 3600.0
     n_properties: int = 3000
     track: str = "reso_pipeline"
     case_id: str = ""
@@ -213,8 +246,14 @@ class ResoIsolatedMilestoneCase:
             generate_dataset(data_dir, seed=42, n_properties=n_props)
 
             prev_cp = None if self.milestone == 1 else (REFERENCE_DIR / f"m{self.milestone - 1}")
-            _prepare_workspace(ws, prev_cp)
+            _prepare_workspace(
+                ws,
+                prev_cp,
+                include_sample_v1=(self.milestone in {1, 2}),
+                include_sample_v2=(self.milestone == 6),
+            )
 
+            t_abs, t_rel = _resolve_transcript_paths(ctx, self.case_id)
             sandbox = CodingSandbox(ws, python_executable=sys.executable)
             loop_res = run_code_loop(
                 client=client,
@@ -226,6 +265,8 @@ class ResoIsolatedMilestoneCase:
                 temperature=ctx.temperature,
                 seed=ctx.seed,
                 extra_body=ctx.extra.get("extra_body"),
+                transcript_path=t_abs,
+                transcript_context={"case_id": self.case_id, "milestone": self.milestone},
             )
 
             if loop_res.stop_reason == "infra_error":
@@ -239,6 +280,9 @@ class ResoIsolatedMilestoneCase:
                     passed=False,
                     score=0.0,
                     steps=loop_res.steps,
+                    stop_reason="infra_error",
+                    completed_cleanly=False,
+                    transcript_path=t_rel,
                     edit_apply_errors=loop_res.edit_apply_errors,
                     edit_apply_attempts=loop_res.edit_apply_attempts,
                     telemetry=loop_res.telemetry,
@@ -252,16 +296,17 @@ class ResoIsolatedMilestoneCase:
             m_grade = grade_workspace(
                 ws, [self.milestone], data_dir, is_m6_auth=(self.milestone == 6)
             )
-            # Score focuses on this milestone's 10 checks while tracking regressions on prior milestones.
             prior_expected = 10 * (self.milestone - 1)
             prior_passed = max(0, grade.passed - m_grade.passed)
             regressions = max(0, prior_expected - prior_passed)
-            passed_all = (
+            completed_cleanly = loop_res.stop_reason == "completed"
+            checks_all_green = (
                 m_grade.total == 10
                 and m_grade.passed == 10
                 and regressions == 0
                 and grade.returncode == 0
             )
+            passed_strict = checks_all_green and completed_cleanly
             score = (m_grade.passed / 10.0) if m_grade.total else 0.0
 
             return CaseResult(
@@ -270,19 +315,24 @@ class ResoIsolatedMilestoneCase:
                 case_id=self.case_id,
                 repeat=ctx.repeat,
                 seed=ctx.seed,
-                status="pass" if passed_all else "fail",
-                passed=passed_all,
+                status="pass" if passed_strict else "fail",
+                passed=passed_strict,
                 score=score,
                 checks_passed=m_grade.passed,
                 checks_total=10,
                 edit_apply_errors=loop_res.edit_apply_errors,
                 edit_apply_attempts=loop_res.edit_apply_attempts,
                 steps=loop_res.steps,
+                stop_reason=loop_res.stop_reason,
+                completed_cleanly=completed_cleanly,
+                transcript_path=t_rel,
                 telemetry=loop_res.telemetry,
                 details={
                     "mode": "isolated",
                     "milestone": self.milestone,
                     "stop_reason": loop_res.stop_reason,
+                    "completed_cleanly": completed_cleanly,
+                    "checks_all_green": checks_all_green,
                     "milestone_passed": m_grade.passed,
                     "milestone_total": 10,
                     "cumulative_passed": grade.passed,
@@ -295,8 +345,8 @@ class ResoIsolatedMilestoneCase:
 
 @dataclass
 class ResoContinuousCase:
-    max_steps_per_milestone: int = 40
-    wall_timeout_per_milestone_s: float = 1800.0
+    max_steps_per_milestone: int = 120
+    wall_timeout_per_milestone_s: float = 3600.0
     n_properties: int = 3000
     track: str = "reso_pipeline"
     case_id: str = "continuous_m1_to_m6"
@@ -309,8 +359,9 @@ class ResoContinuousCase:
             data_dir = root / "data"
             n_props = int(ctx.extra.get("reso_n_properties", self.n_properties))
             generate_dataset(data_dir, seed=42, n_properties=n_props)
-            _prepare_workspace(ws, None)
+            _prepare_workspace(ws, None, include_sample_v1=True, include_sample_v2=False)
 
+            t_abs, t_rel = _resolve_transcript_paths(ctx, self.case_id)
             prev_passing_checks: set[str] = set()
             total_regressions = 0
             strict_milestones = 0
@@ -321,10 +372,16 @@ class ResoContinuousCase:
             total_comp_tok = 0
             total_reason_tok = 0
             total_wall = 0.0
+            ttfts: list[float] = []
+            decode_rates: list[float] = []
             milestone_history: list[dict[str, Any]] = []
             final_checks_passed = 0
+            all_completed_cleanly = True
+            first_non_clean_stop: str | None = None
 
             for k in range(1, 7):
+                if k == 6:
+                    seed_workspace_samples(ws, include_v1=False, include_v2=True)
                 sandbox = CodingSandbox(ws, python_executable=sys.executable)
                 loop_res = run_code_loop(
                     client=client,
@@ -338,6 +395,8 @@ class ResoContinuousCase:
                     temperature=ctx.temperature,
                     seed=ctx.seed,
                     extra_body=ctx.extra.get("extra_body"),
+                    transcript_path=t_abs,
+                    transcript_context={"case_id": self.case_id, "milestone": k},
                 )
                 total_steps += loop_res.steps
                 total_edit_attempts += loop_res.edit_apply_attempts
@@ -346,6 +405,10 @@ class ResoContinuousCase:
                 total_comp_tok += int(loop_res.telemetry.get("completion_tokens", 0))
                 total_reason_tok += int(loop_res.telemetry.get("reasoning_tokens", 0))
                 total_wall += loop_res.wall_s
+                if isinstance(loop_res.telemetry.get("ttft_s"), (int, float)):
+                    ttfts.append(float(loop_res.telemetry["ttft_s"]))
+                if isinstance(loop_res.telemetry.get("decode_tok_s"), (int, float)):
+                    decode_rates.append(float(loop_res.telemetry["decode_tok_s"]))
 
                 if loop_res.stop_reason == "infra_error":
                     return CaseResult(
@@ -358,10 +421,19 @@ class ResoContinuousCase:
                         passed=False,
                         score=0.0,
                         steps=total_steps,
+                        stop_reason="infra_error",
+                        completed_cleanly=False,
+                        transcript_path=t_rel,
                         edit_apply_errors=total_edit_errors,
                         edit_apply_attempts=total_edit_attempts,
                         error=f"M{k}: {loop_res.infra_error}",
                     )
+
+                m_clean = loop_res.stop_reason == "completed"
+                if not m_clean:
+                    all_completed_cleanly = False
+                    if first_non_clean_stop is None:
+                        first_non_clean_stop = loop_res.stop_reason
 
                 grade = grade_workspace(
                     ws, list(range(1, k + 1)), data_dir, is_m6_auth=(k == 6)
@@ -371,35 +443,46 @@ class ResoContinuousCase:
                 total_regressions += len(regressed_now)
                 prev_passing_checks = now_passing
 
-                if grade.passed == 10 * k and grade.total == 10 * k:
+                if grade.passed == 10 * k and grade.total == 10 * k and m_clean:
                     strict_milestones += 1
                 final_checks_passed = grade.passed
                 milestone_history.append(
                     {
                         "milestone": k,
+                        "steps": loop_res.steps,
+                        "wall_s": round(loop_res.wall_s, 1),
                         "stop_reason": loop_res.stop_reason,
+                        "completed_cleanly": m_clean,
                         "passed": grade.passed,
                         "total": 10 * k,
                         "regressed_checks": sorted(regressed_now),
                     }
                 )
 
-            all_green = final_checks_passed == 60
+            import statistics
+
+            overall_stop = "completed" if all_completed_cleanly else (first_non_clean_stop or "incomplete")
+            passed_strict = final_checks_passed == 60 and all_completed_cleanly
             return CaseResult(
                 track=self.track,
                 track_version=TRACK_VERSIONS["reso_pipeline"],
                 case_id=self.case_id,
                 repeat=ctx.repeat,
                 seed=ctx.seed,
-                status="pass" if all_green else "fail",
-                passed=all_green,
+                status="pass" if passed_strict else "fail",
+                passed=passed_strict,
                 score=final_checks_passed / 60.0,
                 checks_passed=final_checks_passed,
                 checks_total=60,
                 edit_apply_errors=total_edit_errors,
                 edit_apply_attempts=total_edit_attempts,
                 steps=total_steps,
+                stop_reason=overall_stop,
+                completed_cleanly=all_completed_cleanly,
+                transcript_path=t_rel,
                 telemetry={
+                    "ttft_s": statistics.median(ttfts) if ttfts else None,
+                    "decode_tok_s": statistics.median(decode_rates) if decode_rates else None,
                     "total_s": total_wall,
                     "prompt_tokens": total_prompt_tok,
                     "completion_tokens": total_comp_tok,
@@ -408,6 +491,9 @@ class ResoContinuousCase:
                 },
                 details={
                     "mode": "continuous",
+                    "stop_reason": overall_stop,
+                    "completed_cleanly": all_completed_cleanly,
+                    "checks_all_green": final_checks_passed == 60,
                     "strict_milestones_passed": strict_milestones,
                     "regressions": total_regressions,
                     "milestone_history": milestone_history,

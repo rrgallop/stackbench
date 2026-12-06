@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from stackbench.client import InfraError, OpenAICompatClient
+from stackbench.schema import sanitize_obj
 
 CODE_TOOLS: list[dict[str, Any]] = [
     {
@@ -286,6 +287,20 @@ class CodeLoopResult:
     edit_error_log: list[dict[str, str]]
     telemetry: dict[str, Any] = field(default_factory=dict)
     infra_error: str | None = None
+    transcript_path: str | None = None
+
+
+def _canonical_json(obj: Any) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def _append_transcript_step(transcript_path: Path | None, record: dict[str, Any]) -> None:
+    if transcript_path is None:
+        return
+    transcript_path.parent.mkdir(parents=True, exist_ok=True)
+    with transcript_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(sanitize_obj(record), sort_keys=True) + "\n")
+        fh.flush()
 
 
 def run_code_loop(
@@ -294,11 +309,14 @@ def run_code_loop(
     sandbox: CodingSandbox,
     system_prompt: str,
     user_prompt: str,
-    max_steps: int = 40,
-    wall_timeout_s: float = 1800.0,
+    max_steps: int = 120,
+    wall_timeout_s: float = 3600.0,
+    loop_repeat_threshold: int = 4,
     temperature: float | None = None,
     seed: int | None = None,
     extra_body: dict[str, Any] | None = None,
+    transcript_path: Path | None = None,
+    transcript_context: dict[str, Any] | None = None,
 ) -> CodeLoopResult:
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": system_prompt},
@@ -318,16 +336,28 @@ def run_code_loop(
     undeclared_tools: list[str] = []
     final_message = ""
     stop_reason = "completed"
+    last_call_sig: tuple[str, str, str] | None = None
+    repeat_streak = 0
+    ctx_fields = dict(transcript_context or {})
 
     while True:
         if wall_timeout_s > 0 and time.perf_counter() - t0 >= wall_timeout_s:
             stop_reason = "wall_timeout"
+            _append_transcript_step(
+                transcript_path,
+                {**ctx_fields, "step": steps, "elapsed_s": round(time.perf_counter() - t0, 3), "stop_reason": stop_reason},
+            )
             break
         if steps >= max_steps:
             stop_reason = "step_budget_exceeded"
+            _append_transcript_step(
+                transcript_path,
+                {**ctx_fields, "step": steps, "elapsed_s": round(time.perf_counter() - t0, 3), "stop_reason": stop_reason},
+            )
             break
 
         steps += 1
+        step_t0 = time.perf_counter()
         try:
             resp = client.chat(
                 messages,
@@ -337,6 +367,18 @@ def run_code_loop(
                 extra_body=extra_body,
             )
         except InfraError as exc:
+            err_msg = f"{exc.error_type}: {exc}"
+            _append_transcript_step(
+                transcript_path,
+                {
+                    **ctx_fields,
+                    "step": steps,
+                    "elapsed_s": round(time.perf_counter() - t0, 3),
+                    "step_s": round(time.perf_counter() - step_t0, 3),
+                    "stop_reason": "infra_error",
+                    "error": err_msg,
+                },
+            )
             return CodeLoopResult(
                 stop_reason="infra_error",
                 final_message="",
@@ -357,7 +399,8 @@ def run_code_loop(
                     undeclared_tools,
                     time.perf_counter() - t0,
                 ),
-                infra_error=f"{exc.error_type}: {exc}",
+                infra_error=err_msg,
+                transcript_path=str(transcript_path) if transcript_path else None,
             )
 
         tel = resp.telemetry
@@ -388,13 +431,53 @@ def run_code_loop(
         if not resp.tool_calls:
             final_message = resp.content
             stop_reason = "completed"
+            _append_transcript_step(
+                transcript_path,
+                {
+                    **ctx_fields,
+                    "step": steps,
+                    "elapsed_s": round(time.perf_counter() - t0, 3),
+                    "step_s": round(time.perf_counter() - step_t0, 3),
+                    "ttft_s": tel.ttft_s,
+                    "decode_tok_s": tel.decode_tok_s,
+                    "prompt_tokens": tel.prompt_tokens,
+                    "completion_tokens": tel.completion_tokens,
+                    "reasoning_tokens": tel.reasoning_tokens,
+                    "reasoning_chars": len(resp.reasoning),
+                    "visible_tokens": tel.visible_tokens,
+                    "assistant_text": resp.content,
+                    "tool_calls": [],
+                    "stop_reason": stop_reason,
+                },
+            )
             break
 
+        step_tool_records: list[dict[str, Any]] = []
+        loop_tripped = False
         for tc in resp.tool_calls:
             if tc.malformed or tc.arguments is None:
                 tool_out: dict[str, Any] = {"ok": False, "error": "malformed_tool_arguments_json"}
+                norm_args = tc.arguments_raw.strip()
             else:
                 tool_out = sandbox.dispatch(tc.name, tc.arguments)
+                norm_args = _canonical_json(tc.arguments)
+
+            sig = (tc.name, norm_args, _canonical_json(tool_out))
+            if sig == last_call_sig:
+                repeat_streak += 1
+            else:
+                last_call_sig = sig
+                repeat_streak = 1
+
+            step_tool_records.append(
+                {
+                    "id": tc.id,
+                    "name": tc.name,
+                    "arguments": tc.arguments if not tc.malformed else tc.arguments_raw,
+                    "malformed": tc.malformed,
+                    "output": tool_out,
+                }
+            )
             messages.append(
                 {
                     "role": "tool",
@@ -403,6 +486,32 @@ def run_code_loop(
                     "content": json.dumps(tool_out),
                 }
             )
+            if repeat_streak >= loop_repeat_threshold:
+                loop_tripped = True
+
+        step_stop = "loop_detected" if loop_tripped else None
+        _append_transcript_step(
+            transcript_path,
+            {
+                **ctx_fields,
+                "step": steps,
+                "elapsed_s": round(time.perf_counter() - t0, 3),
+                "step_s": round(time.perf_counter() - step_t0, 3),
+                "ttft_s": tel.ttft_s,
+                "decode_tok_s": tel.decode_tok_s,
+                "prompt_tokens": tel.prompt_tokens,
+                "completion_tokens": tel.completion_tokens,
+                "reasoning_tokens": tel.reasoning_tokens,
+                "reasoning_chars": len(resp.reasoning),
+                "visible_tokens": tel.visible_tokens,
+                "assistant_text": resp.content,
+                "tool_calls": step_tool_records,
+                "stop_reason": step_stop,
+            },
+        )
+        if loop_tripped:
+            stop_reason = "loop_detected"
+            break
 
     wall_s = time.perf_counter() - t0
     return CodeLoopResult(
@@ -425,6 +534,7 @@ def run_code_loop(
             undeclared_tools,
             wall_s,
         ),
+        transcript_path=str(transcript_path) if transcript_path else None,
     )
 
 

@@ -93,13 +93,72 @@ def test_code_loop_executes_tools_and_finishes(tmp_path: Path) -> None:
         model="m",
         transport=httpx.MockTransport(handler),
     )
+    transcript_file = tmp_path / "transcript.jsonl"
     res = run_code_loop(
         client=client,
         sandbox=sb,
         system_prompt="sys",
         user_prompt="create ans.txt",
         max_steps=5,
+        transcript_path=transcript_file,
     )
     assert res.stop_reason == "completed"
     assert res.steps == 2
     assert (ws / "ans.txt").read_text(encoding="utf-8") == "ok\n"
+    assert transcript_file.is_file()
+    tx_rows = [json.loads(line) for line in transcript_file.read_text(encoding="utf-8").splitlines()]
+    assert len(tx_rows) == 2
+    assert tx_rows[0]["tool_calls"][0]["name"] == "write_file"
+    assert tx_rows[1]["stop_reason"] == "completed"
+
+
+def test_code_loop_detects_four_identical_tool_calls(tmp_path: Path) -> None:
+    ws = tmp_path / "ws_loop_det"
+    ws.mkdir()
+    sb = CodingSandbox(ws)
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        chunks = [
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_rep",
+                                    "function": {
+                                        "name": "read_file",
+                                        "arguments": json.dumps({"path": "missing.py"}),
+                                    },
+                                }
+                            ]
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ]
+            }
+        ]
+        body = "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
+        return httpx.Response(
+            200, content=body.encode("utf-8"), headers={"content-type": "text/event-stream"}
+        )
+
+    client = OpenAICompatClient(
+        base_url="http://localhost:8000/v1",
+        model="m",
+        transport=httpx.MockTransport(handler),
+    )
+    tx_path = tmp_path / "loop_tx.jsonl"
+    res = run_code_loop(
+        client=client,
+        sandbox=sb,
+        system_prompt="sys",
+        user_prompt="loop",
+        max_steps=20,
+        transcript_path=tx_path,
+    )
+    assert res.stop_reason == "loop_detected"
+    assert res.steps == 4
+    tx_rows = [json.loads(line) for line in tx_path.read_text(encoding="utf-8").splitlines()]
+    assert tx_rows[-1]["stop_reason"] == "loop_detected"
