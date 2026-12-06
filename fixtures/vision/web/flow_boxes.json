@@ -1,0 +1,45 @@
+{
+  "viewport": [
+    1440,
+    900
+  ],
+  "screens": [
+    "flow_screen1.png",
+    "flow_screen2.png",
+    "flow_screen3.png",
+    "flow_screen4.png"
+  ],
+  "screen1_valid_boxes": [
+    [
+      813,
+      484,
+      925,
+      512
+    ],
+    [
+      895,
+      388,
+      925,
+      418
+    ]
+  ],
+  "screen2_target_box": [
+    1292,
+    780,
+    1346,
+    800
+  ],
+  "screen3_target_box": [
+    1074,
+    129,
+    1176,
+    165
+  ],
+  "expected_final_json": {
+    "address": "814 Birchwood Ln",
+    "initial_list_price": 785000,
+    "price_cut_amount": 25000,
+    "current_price": 760000,
+    "event_count": 3
+  }
+}

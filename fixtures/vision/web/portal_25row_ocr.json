@@ -1,0 +1,44 @@
+{
+  "image": "portal_25row_ocr.png",
+  "viewport": [
+    1440,
+    900
+  ],
+  "expected_pending_price_cuts": [
+    {
+      "mls_id": "M-202",
+      "address": "219 Elmwood Ct",
+      "list_price": 612000,
+      "price_cut": -18000,
+      "dom": 27
+    },
+    {
+      "mls_id": "M-206",
+      "address": "618 Magnolia Ave",
+      "list_price": 659000,
+      "price_cut": -21000,
+      "dom": 44
+    },
+    {
+      "mls_id": "M-210",
+      "address": "155 Baycrest Pl",
+      "list_price": 872000,
+      "price_cut": -30000,
+      "dom": 29
+    },
+    {
+      "mls_id": "M-212",
+      "address": "377 Laurel Way",
+      "list_price": 738000,
+      "price_cut": -12000,
+      "dom": 22
+    },
+    {
+      "mls_id": "M-217",
+      "address": "832 Creekside Dr",
+      "list_price": 514500,
+      "price_cut": -15500,
+      "dom": 41
+    }
+  ]
+}

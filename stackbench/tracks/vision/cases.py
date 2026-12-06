@@ -1,26 +1,23 @@
 from __future__ import annotations
 
 import json
-import math
 import re
-from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from stackbench import TRACK_VERSIONS
 from stackbench.client import InfraError, OpenAICompatClient
 from stackbench.packs import RunContext
 from stackbench.schema import CaseResult
-from stackbench.tracks.vision.renderer import (
-    PILLOW_AVAILABLE,
-    png_to_data_url,
-    render_architecture_topology_trace,
-    render_chart_axis_legend_trap,
-    render_dashboard_kpi_grid,
-    render_degraded_invoice_ocr,
-    render_two_screenshot_diff,
-    render_ui_form_error_state,
+from stackbench.tracks.vision.contact_sheets import (
+    PROPERTIES_FIXTURES_DIR,
+    compose_contact_sheet,
+    load_properties_manifest,
+    spearman_rank_correlation,
 )
+from stackbench.tracks.vision.render_web import WEB_FIXTURES_DIR
+from stackbench.tracks.vision.renderer import PILLOW_AVAILABLE, png_to_data_url
 
 
 def _extract_json(text: str) -> tuple[bool, Any]:
@@ -30,250 +27,819 @@ def _extract_json(text: str) -> tuple[bool, Any]:
     try:
         return True, json.loads(candidate)
     except json.JSONDecodeError:
+        for open_c, close_c in (("{", "}"), ("[", "]")):
+            i = candidate.find(open_c)
+            j = candidate.rfind(close_c)
+            if i != -1 and j > i:
+                try:
+                    return True, json.loads(candidate[i : j + 1])
+                except json.JSONDecodeError:
+                    pass
         return False, None
 
 
-def grade_chart_axis_legend_trap(text: str) -> tuple[bool, list[str]]:
+def _point_in_box(x: float, y: float, box: list[int], pad: int = 2) -> bool:
+    return (box[0] - pad) <= x <= (box[2] + pad) and (box[1] - pad) <= y <= (box[3] + pad)
+
+
+def _extract_xy(text: str) -> tuple[bool, float, float]:
+    ok, data = _extract_json(text)
+    if ok and isinstance(data, dict):
+        x = data.get("x")
+        y = data.get("y")
+        if isinstance(x, (int, float)) and isinstance(y, (int, float)) and not isinstance(x, bool) and not isinstance(y, bool):
+            return True, float(x), float(y)
+    m = re.search(r"\bclick\s*\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*\)", text, re.IGNORECASE)
+    if m:
+        return True, float(m.group(1)), float(m.group(2))
+    return False, 0.0, 0.0
+
+
+def grade_blinded_pair_consistency(resp_ab: str, resp_ba: str) -> tuple[bool, list[str], dict[str, Any]]:
+    reasons: list[str] = []
+    ok_ab, data_ab = _extract_json(resp_ab)
+    ok_ba, data_ba = _extract_json(resp_ba)
+    if not ok_ab or not isinstance(data_ab, dict):
+        reasons.append("invalid_json_ab")
+    if not ok_ba or not isinstance(data_ba, dict):
+        reasons.append("invalid_json_ba")
+    if reasons:
+        return False, reasons, {}
+
+    win_ab = str(data_ab.get("winner", "")).strip().upper()
+    win_ba = str(data_ba.get("winner", "")).strip().upper()
+    if win_ab not in {"X", "HOME X"}:
+        reasons.append(f"wrong_ab_winner:{win_ab}")
+    if win_ba not in {"Y", "HOME Y"}:
+        reasons.append(f"wrong_ba_winner:{win_ba}")
+
+    for label, d in (("ab", data_ab), ("ba", data_ba)):
+        for key in ("curb_x", "curb_y", "kitchen_bath_x", "kitchen_bath_y", "overall_condition_x", "overall_condition_y"):
+            if not isinstance(d.get(key), (int, float)):
+                reasons.append(f"missing_score_{label}_{key}")
+
+    if isinstance(data_ab.get("overall_condition_x"), (int, float)) and isinstance(data_ab.get("overall_condition_y"), (int, float)):
+        if float(data_ab["overall_condition_x"]) <= float(data_ab["overall_condition_y"]):
+            reasons.append("ab_overall_score_not_higher_for_X")
+    if isinstance(data_ba.get("overall_condition_x"), (int, float)) and isinstance(data_ba.get("overall_condition_y"), (int, float)):
+        if float(data_ba["overall_condition_y"]) <= float(data_ba["overall_condition_x"]):
+            reasons.append("ba_overall_score_not_higher_for_Y")
+
+    consistent = win_ab in {"X", "HOME X"} and win_ba in {"Y", "HOME Y"}
+    return len(reasons) == 0, reasons, {"ab_winner": win_ab, "ba_winner": win_ba, "position_consistent": consistent}
+
+
+def grade_blinded_four_home_rank_order(text: str) -> tuple[bool, list[str], dict[str, Any]]:
+    ok, data = _extract_json(text)
+    if not ok or not isinstance(data, dict):
+        return False, ["invalid_json"], {}
+    ranked = data.get("ranked_best_to_worst")
+    if not isinstance(ranked, list) or len(ranked) != 4:
+        return False, ["expected_4_home_ranking"], {}
+    norm = [str(x).strip().upper().replace("HOME ", "") for x in ranked]
+    if set(norm) != {"A", "B", "C", "D"}:
+        return False, [f"invalid_home_labels:{norm}"], {}
+
+    # True order best -> worst: B (Tier 4), D (Tier 3), A (Tier 2), C (Tier 1).
+    true_rank = {"B": 1, "D": 2, "A": 3, "C": 4}
+    pred_rank = {home: idx + 1 for idx, home in enumerate(norm)}
+    order_keys = ["A", "B", "C", "D"]
+    rho = spearman_rank_correlation([true_rank[k] for k in order_keys], [pred_rank[k] for k in order_keys])
+
+    reasons: list[str] = []
+    if rho < 0.80:
+        reasons.append(f"spearman_below_0_80:{rho:.3f}")
+    if norm[0] != "B":
+        reasons.append(f"wrong_best_home:{norm[0]}")
+    if norm[3] != "C":
+        reasons.append(f"wrong_worst_home:{norm[3]}")
+    return len(reasons) == 0, reasons, {"spearman_rho": round(rho, 4), "ranked": norm}
+
+
+def grade_campaign_reshoot_detector(text: str) -> tuple[bool, list[str]]:
     ok, data = _extract_json(text)
     if not ok or not isinstance(data, dict):
         return False, ["invalid_json"]
     reasons: list[str] = []
-    if data.get("q3_throughput_kreqs") != 86:
-        reasons.append(f"wrong_q3_throughput:{data.get('q3_throughput_kreqs')}")
-    if data.get("q3_latency_ms") != 6:
-        reasons.append(f"wrong_q3_latency:{data.get('q3_latency_ms')}")
+    cls = str(data.get("classification", "")).strip().lower()
+    if cls != "partial_reshoot":
+        reasons.append(f"wrong_classification:{cls}")
+    reused = {int(x) for x in (data.get("reused_campaign2_tiles") or []) if isinstance(x, (int, float)) or str(x).isdigit()}
+    new_tiles = {int(x) for x in (data.get("new_campaign2_tiles") or []) if isinstance(x, (int, float)) or str(x).isdigit()}
+    if reused != {1, 2, 4, 6}:
+        reasons.append(f"wrong_reused_tiles:{sorted(reused)}")
+    if new_tiles != {3, 5}:
+        reasons.append(f"wrong_new_tiles:{sorted(new_tiles)}")
     return len(reasons) == 0, reasons
 
 
-def grade_dashboard_kpi_grid(text: str) -> tuple[bool, list[str]]:
+def grade_dense_12tile_defect_and_feature_audit(text: str) -> tuple[bool, list[str]]:
     ok, data = _extract_json(text)
     if not ok or not isinstance(data, dict):
         return False, ["invalid_json"]
-    services = data.get("services")
-    if not isinstance(services, dict):
-        return False, ["missing_services_dict"]
-    expected = {
-        "ingest-api": ("HEALTHY", 42, 0.1, 16),
-        "search-router": ("DEGRADED", 185, 1.8, 12),
-        "alert-relay": ("DOWN", 990, 14.5, 0),
-    }
     reasons: list[str] = []
-    for name, (st, p99, err, wrk) in expected.items():
-        row = services.get(name)
-        if not isinstance(row, dict):
-            reasons.append(f"missing_service:{name}")
+
+    def _int_set(key: str) -> set[int]:
+        raw = data.get(key)
+        if not isinstance(raw, list):
+            return set()
+        return {int(x) for x in raw if isinstance(x, (int, float)) or str(x).isdigit()}
+
+    if _int_set("kitchen_tiles") != {2, 6, 10}:
+        reasons.append(f"wrong_kitchen_tiles:{sorted(_int_set('kitchen_tiles'))}")
+    if _int_set("bathroom_tiles") != {3, 8, 12}:
+        reasons.append(f"wrong_bathroom_tiles:{sorted(_int_set('bathroom_tiles'))}")
+    if _int_set("exterior_tiles") != {1, 7}:
+        reasons.append(f"wrong_exterior_tiles:{sorted(_int_set('exterior_tiles'))}")
+    if data.get("has_pool") is not True:
+        reasons.append(f"has_pool_must_be_true:{data.get('has_pool')}")
+    if data.get("pool_tile") != 4:
+        reasons.append(f"wrong_pool_tile:{data.get('pool_tile')}")
+    dated = _int_set("dated_fixer_tiles")
+    tier4_tiles = {2, 4, 7, 11, 12}
+    if len(dated & {1, 6, 8}) < 2:
+        reasons.append(f"missed_dated_fixer_tiles:{sorted(dated)}")
+    if dated & tier4_tiles:
+        reasons.append(f"misclassified_renovated_as_dated:{sorted(dated & tier4_tiles)}")
+    return len(reasons) == 0, reasons
+
+
+def grade_pro_vs_phone_photo_quality(text: str) -> tuple[bool, list[str]]:
+    ok, data = _extract_json(text)
+    if not ok or not isinstance(data, dict):
+        return False, ["invalid_json"]
+    reasons: list[str] = []
+    if str(data.get("better_photo_quality", "")).strip().upper() not in {"X", "SHEET X"}:
+        reasons.append(f"wrong_better_photo_quality:{data.get('better_photo_quality')}")
+    if str(data.get("sheet_x_renovation_tier", "")).strip().lower() != "updated_modern":
+        reasons.append(f"wrong_sheet_x_tier:{data.get('sheet_x_renovation_tier')}")
+    if str(data.get("sheet_y_renovation_tier", "")).strip().lower() != "updated_modern":
+        reasons.append(f"wrong_sheet_y_tier:{data.get('sheet_y_renovation_tier')}")
+    if data.get("renovation_levels_comparable") is not True:
+        reasons.append(f"renovation_levels_comparable_must_be_true:{data.get('renovation_levels_comparable')}")
+    return len(reasons) == 0, reasons
+
+
+def grade_cua_modal_dismiss(text: str, meta: dict[str, Any]) -> tuple[bool, list[str], dict[str, Any]]:
+    ok, x, y = _extract_xy(text)
+    if not ok:
+        return False, ["missing_click_coordinates"], {}
+    valid_boxes: dict[str, list[int]] = meta["valid_target_boxes"]
+    for name, box in valid_boxes.items():
+        if _point_in_box(x, y, box):
+            return True, [], {"x": x, "y": y, "hit": name}
+    for trap_name, box in (meta.get("trap_boxes") or {}).items():
+        if _point_in_box(x, y, box):
+            return False, [f"clicked_trap:{trap_name}"], {"x": x, "y": y, "hit": trap_name}
+    return False, [f"click_missed_modal_dismiss:({x},{y})"], {"x": x, "y": y}
+
+
+def grade_cua_dense_table_row_action(text: str, meta: dict[str, Any]) -> tuple[bool, list[str], dict[str, Any]]:
+    ok, x, y = _extract_xy(text)
+    if not ok:
+        return False, ["missing_click_coordinates"], {}
+    if _point_in_box(x, y, meta["target_box"]):
+        return True, [], {"x": x, "y": y, "hit": "row_14_history"}
+    for nname, box in (meta.get("neighbor_boxes") or {}).items():
+        if _point_in_box(x, y, box):
+            return False, [f"clicked_wrong_neighbor:{nname}"], {"x": x, "y": y, "hit": nname}
+    return False, [f"click_missed_row14_history:({x},{y})"], {"x": x, "y": y}
+
+
+def grade_cua_flow_final_json(text: str, expected: dict[str, Any]) -> tuple[bool, list[str]]:
+    ok, data = _extract_json(text)
+    if not ok or not isinstance(data, dict):
+        return False, ["invalid_final_json"]
+    reasons: list[str] = []
+    if str(data.get("address", "")).strip().lower() != str(expected["address"]).lower():
+        reasons.append(f"wrong_address:{data.get('address')}")
+    for k in ("initial_list_price", "price_cut_amount", "current_price", "event_count"):
+        got = data.get(k)
+        exp = expected[k]
+        if k == "price_cut_amount" and isinstance(got, (int, float)) and abs(got) == exp:
             continue
-        if str(row.get("status", "")).upper() != st:
-            reasons.append(f"wrong_status:{name}:{row.get('status')}")
-        if row.get("p99_ms") != p99:
-            reasons.append(f"wrong_p99:{name}:{row.get('p99_ms')}")
-        if not isinstance(row.get("error_rate_pct"), (int, float)) or not math.isclose(
-            float(row["error_rate_pct"]), err, abs_tol=0.05
-        ):
-            reasons.append(f"wrong_err:{name}:{row.get('error_rate_pct')}")
-        if row.get("workers") != wrk:
-            reasons.append(f"wrong_workers:{name}:{row.get('workers')}")
+        if got != exp:
+            reasons.append(f"wrong_{k}:{got}")
     return len(reasons) == 0, reasons
 
 
-def grade_degraded_invoice_ocr(text: str) -> tuple[bool, list[str]]:
+def grade_web_25row_portal_table_ocr(text: str, expected_rows: list[dict[str, Any]]) -> tuple[bool, list[str]]:
+    ok, data = _extract_json(text)
+    if not ok or not isinstance(data, dict):
+        return False, ["invalid_json"]
+    rows = data.get("rows")
+    if not isinstance(rows, list):
+        return False, ["missing_rows_list"]
+    reasons: list[str] = []
+    exp_by_id = {r["mls_id"]: r for r in expected_rows}
+    got_by_id: dict[str, dict[str, Any]] = {}
+    for item in rows:
+        if not isinstance(item, dict):
+            reasons.append("non_object_row")
+            continue
+        mid = str(item.get("mls_id", "")).strip().upper()
+        got_by_id[mid] = item
+
+    if set(got_by_id.keys()) != set(exp_by_id.keys()):
+        reasons.append(f"mls_id_set_mismatch:got={sorted(got_by_id.keys())}_exp={sorted(exp_by_id.keys())}")
+    for mid, exp in exp_by_id.items():
+        got = got_by_id.get(mid)
+        if not got:
+            continue
+        got_addr = re.sub(r"[*†\s]+$", "", str(got.get("address", "")).strip()).lower()
+        if got_addr != exp["address"].lower():
+            reasons.append(f"{mid}_wrong_address:{got.get('address')}")
+        if got.get("list_price") != exp["list_price"]:
+            reasons.append(f"{mid}_wrong_list_price:{got.get('list_price')}")
+        got_cut = got.get("price_cut")
+        if got_cut != exp["price_cut"] and got_cut != abs(exp["price_cut"]):
+            reasons.append(f"{mid}_wrong_price_cut:{got_cut}")
+        if got.get("dom") != exp["dom"]:
+            reasons.append(f"{mid}_wrong_dom:{got.get('dom')}")
+    return len(reasons) == 0, reasons
+
+
+def grade_web_1440p_subtle_diff(text: str, expected: dict[str, Any]) -> tuple[bool, list[str]]:
     ok, data = _extract_json(text)
     if not ok or not isinstance(data, dict):
         return False, ["invalid_json"]
     reasons: list[str] = []
-    if str(data.get("invoice_number", "")).strip().upper() != "INV-9042":
-        reasons.append(f"wrong_invoice_number:{data.get('invoice_number')}")
-    if not isinstance(data.get("subtotal"), (int, float)) or not math.isclose(float(data["subtotal"]), 1850.0, abs_tol=0.01):
-        reasons.append(f"wrong_subtotal:{data.get('subtotal')}")
-    if not isinstance(data.get("tax"), (int, float)) or not math.isclose(float(data["tax"]), 148.0, abs_tol=0.01):
-        reasons.append(f"wrong_tax:{data.get('tax')}")
-    if not isinstance(data.get("total"), (int, float)) or not math.isclose(float(data["total"]), 1998.0, abs_tol=0.01):
-        reasons.append(f"wrong_total:{data.get('total')}")
+    for k in ("price_change_row", "price_before", "price_after", "status_change_row", "total_count_before", "total_count_after"):
+        if data.get(k) != expected[k]:
+            reasons.append(f"wrong_{k}:{data.get(k)}")
+    for k in ("status_before", "status_after", "toggled_filter"):
+        if str(data.get(k, "")).strip().lower() != str(expected[k]).lower():
+            reasons.append(f"wrong_{k}:{data.get(k)}")
+    if data.get("filter_after_checked") is not expected["filter_after_checked"]:
+        reasons.append(f"wrong_filter_after_checked:{data.get('filter_after_checked')}")
     return len(reasons) == 0, reasons
 
 
-def grade_ui_form_error_state(text: str) -> tuple[bool, list[str]]:
-    ok, data = _extract_json(text)
-    if not ok or not isinstance(data, dict):
-        return False, ["invalid_json"]
-    reasons: list[str] = []
-    if str(data.get("active_tab", "")).strip().lower() != "security":
-        reasons.append(f"wrong_active_tab:{data.get('active_tab')}")
-    if data.get("submit_disabled") is not True:
-        reasons.append(f"submit_disabled_must_be_true:{data.get('submit_disabled')}")
-    err_txt = str(data.get("error_message", "")).lower()
-    if "12 characters" not in err_txt or "password" not in err_txt:
-        reasons.append(f"wrong_error_message:{data.get('error_message')}")
-    return len(reasons) == 0, reasons
+def _prop_path(manifest: dict[str, Any], tier_key: str, room_key: str, root: Path) -> Path:
+    rel = manifest["properties"][tier_key]["rooms"][room_key]
+    return root / rel
 
 
-def grade_two_screenshot_diff(text: str) -> tuple[bool, list[str]]:
-    ok, data = _extract_json(text)
-    if not ok or not isinstance(data, dict):
-        return False, ["invalid_json"]
-    reasons: list[str] = []
-    if data.get("workers_before") != 12 or data.get("workers_after") != 16:
-        reasons.append("wrong_workers_diff")
-    if str(data.get("autoscale_before", "")).upper() != "OFF" or str(data.get("autoscale_after", "")).upper() != "ON":
-        reasons.append("wrong_autoscale_diff")
-    if data.get("queue_before") != 42 or data.get("queue_after") != 19:
-        reasons.append("wrong_queue_diff")
-    return len(reasons) == 0, reasons
-
-
-def grade_architecture_topology_trace(text: str) -> tuple[bool, list[str]]:
-    ok, data = _extract_json(text)
-    if not ok or not isinstance(data, dict):
-        return False, ["invalid_json"]
-    reasons: list[str] = []
-    ports = data.get("ports")
-    expected_ports = {"Gateway": 443, "Auth": 8443, "Ledger": 9090, "Postgres": 5432}
-    if not isinstance(ports, dict):
-        reasons.append("missing_ports")
-    else:
-        norm_ports = {str(k).strip().lower(): v for k, v in ports.items()}
-        for svc, p in expected_ports.items():
-            if norm_ports.get(svc.lower()) != p:
-                reasons.append(f"wrong_port:{svc}:{norm_ports.get(svc.lower())}")
-    if str(data.get("degraded_from", "")).strip().lower() != "auth":
-        reasons.append(f"wrong_degraded_from:{data.get('degraded_from')}")
-    if str(data.get("degraded_to", "")).strip().lower() != "ledger":
-        reasons.append(f"wrong_degraded_to:{data.get('degraded_to')}")
-    return len(reasons) == 0, reasons
+def _vision_user_message(prompt: str, png_list: list[bytes]) -> dict[str, Any]:
+    parts: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
+    for png in png_list:
+        parts.append({"type": "image_url", "image_url": {"url": png_to_data_url(png)}})
+    return {"role": "user", "content": parts}
 
 
 @dataclass
-class VisionCaseSpec:
+class VisionCase:
     case_id: str
+    family: str
     description: str
-    prompt: str
-    render_fn: Callable[[], list[bytes]]
-    grader: Callable[[str], tuple[bool, list[str]]]
-
-
-VISION_CASE_SPECS: list[VisionCaseSpec] = [
-    VisionCaseSpec(
-        case_id="chart_axis_legend_trap",
-        description="Read Q3 values from a dual-axis non-zero baseline chart with explicit legend colors.",
-        prompt='Inspect the chart carefully (mind left vs right axis and legend) and return JSON: {"q3_throughput_kreqs": int, "q3_latency_ms": int}.',
-        render_fn=lambda: [render_chart_axis_legend_trap()],
-        grader=grade_chart_axis_legend_trap,
-    ),
-    VisionCaseSpec(
-        case_id="dashboard_kpi_grid",
-        description="Extract service statuses and tabular KPI metrics from a rendered ops dashboard.",
-        prompt=(
-            "Extract all 3 services from the dashboard screenshot into JSON: "
-            '{"services": {"ingest-api": {"status": str, "p99_ms": int, "error_rate_pct": float, "workers": int}, ...}}.'
-        ),
-        render_fn=lambda: [render_dashboard_kpi_grid()],
-        grader=grade_dashboard_kpi_grid,
-    ),
-    VisionCaseSpec(
-        case_id="degraded_invoice_ocr",
-        description="Read a rotated low-contrast invoice and return strict JSON totals.",
-        prompt='Read the invoice image and return JSON: {"invoice_number": str, "subtotal": float, "tax": float, "total": float}.',
-        render_fn=lambda: [render_degraded_invoice_ocr()],
-        grader=grade_degraded_invoice_ocr,
-    ),
-    VisionCaseSpec(
-        case_id="ui_form_error_state",
-        description="Identify active tab, disabled button state, and inline error message from a UI screenshot.",
-        prompt='Inspect the UI form screenshot and return JSON: {"active_tab": str, "submit_disabled": bool, "error_message": str}.',
-        render_fn=lambda: [render_ui_form_error_state()],
-        grader=grade_ui_form_error_state,
-    ),
-    VisionCaseSpec(
-        case_id="two_screenshot_diff",
-        description="Compare Before and After cluster screenshots and extract the 3 changed fields.",
-        prompt=(
-            "Compare the two screenshots (Before then After) and return JSON: "
-            '{"workers_before": int, "workers_after": int, "autoscale_before": "OFF"|"ON", "autoscale_after": "OFF"|"ON", "queue_before": int, "queue_after": int}.'
-        ),
-        render_fn=lambda: list(render_two_screenshot_diff()),
-        grader=grade_two_screenshot_diff,
-    ),
-    VisionCaseSpec(
-        case_id="architecture_topology_trace",
-        description="Trace service ports and identify the degraded link in a rendered architecture diagram.",
-        prompt='Inspect the topology diagram and return JSON: {"ports": {"Gateway": int, "Auth": int, "Ledger": int, "Postgres": int}, "degraded_from": str, "degraded_to": str}.',
-        render_fn=lambda: [render_architecture_topology_trace()],
-        grader=grade_architecture_topology_trace,
-    ),
-]
-
-
-@dataclass
-class VisionTrackCase:
-    spec: VisionCaseSpec
     track: str = "vision"
+    properties_dir: Path = PROPERTIES_FIXTURES_DIR
+    web_dir: Path = WEB_FIXTURES_DIR
 
-    @property
-    def case_id(self) -> str:
-        return self.spec.case_id
-
-    @property
-    def description(self) -> str:
-        return self.spec.description
-
-    def run(self, client: OpenAICompatClient, ctx: RunContext) -> CaseResult:
-        if not PILLOW_AVAILABLE:
-            return CaseResult(
-                track=self.track,
-                track_version=TRACK_VERSIONS["vision"],
-                case_id=self.case_id,
-                repeat=ctx.repeat,
-                seed=ctx.seed,
-                status="skipped",
-                passed=False,
-                score=0.0,
-                error="pillow_not_installed",
-            )
-
-        images = self.spec.render_fn()
-        content_parts: list[dict[str, Any]] = [{"type": "text", "text": self.spec.prompt}]
-        for png_bytes in images:
-            content_parts.append(
-                {"type": "image_url", "image_url": {"url": png_to_data_url(png_bytes)}}
-            )
-
-        try:
-            resp = client.chat(
-                [{"role": "user", "content": content_parts}],
-                temperature=ctx.temperature,
-                seed=ctx.seed,
-            )
-        except InfraError as exc:
-            return CaseResult(
-                track=self.track,
-                track_version=TRACK_VERSIONS["vision"],
-                case_id=self.case_id,
-                repeat=ctx.repeat,
-                seed=ctx.seed,
-                status="infra_error",
-                passed=False,
-                score=0.0,
-                steps=0,
-                error=f"{exc.error_type}: {exc}",
-            )
-
-        passed, reasons = self.spec.grader(resp.content)
+    def _skipped(self, ctx: RunContext, reason: str) -> CaseResult:
         return CaseResult(
             track=self.track,
             track_version=TRACK_VERSIONS["vision"],
             case_id=self.case_id,
             repeat=ctx.repeat,
             seed=ctx.seed,
-            status="pass" if passed else "fail",
-            passed=passed,
-            score=1.0 if passed else 0.0,
-            checks_passed=1 if passed else 0,
-            checks_total=1,
-            steps=1,
-            telemetry=resp.telemetry.to_dict(),
-            details={"failure_reasons": reasons, "image_count": len(images)},
+            status="skipped",
+            passed=False,
+            score=0.0,
+            steps=0,
+            error=reason,
         )
 
+    def _infra_err(self, ctx: RunContext, exc: InfraError, steps: int = 0) -> CaseResult:
+        return CaseResult(
+            track=self.track,
+            track_version=TRACK_VERSIONS["vision"],
+            case_id=self.case_id,
+            repeat=ctx.repeat,
+            seed=ctx.seed,
+            status="infra_error",
+            passed=False,
+            score=0.0,
+            steps=steps,
+            error=f"{exc.error_type}: {exc}",
+        )
 
-def build_vision_cases() -> list[VisionTrackCase]:
-    return [VisionTrackCase(spec=spec) for spec in VISION_CASE_SPECS]
+    def run(self, client: OpenAICompatClient, ctx: RunContext) -> CaseResult:
+        if self.family == "properties":
+            return self._run_properties_case(client, ctx)
+        return self._run_web_case(client, ctx)
+
+    def _run_properties_case(self, client: OpenAICompatClient, ctx: RunContext) -> CaseResult:
+        if not PILLOW_AVAILABLE:
+            return self._skipped(ctx, "pillow_not_installed")
+        manifest = load_properties_manifest(self.properties_dir)
+        if manifest is None:
+            return self._skipped(ctx, "missing_property_fixtures_manifest")
+
+        extra_body = ctx.extra.get("extra_body")
+
+        if self.case_id == "blinded_pair_ranking":
+            t4_imgs = [_prop_path(manifest, "tier4", r, self.properties_dir) for r in ("exterior", "kitchen", "bathroom", "living")]
+            t2_imgs = [_prop_path(manifest, "tier2", r, self.properties_dir) for r in ("exterior", "kitchen", "bathroom", "living")]
+            prompt = (
+                "Compare the two blinded 4-photo residential property contact sheets (Home X first, Home Y second). "
+                "Score each home from 1 to 10 on curb appeal, kitchen/bath condition, and overall condition, and choose the superior home ('X' or 'Y'). "
+                'Return strict JSON: {"curb_x": int, "curb_y": int, "kitchen_bath_x": int, "kitchen_bath_y": int, '
+                '"overall_condition_x": int, "overall_condition_y": int, "winner": "X"|"Y"}.'
+            )
+            ab_sheets = [
+                compose_contact_sheet(t4_imgs, cols=2, rows=2, header_label="Home X"),
+                compose_contact_sheet(t2_imgs, cols=2, rows=2, header_label="Home Y"),
+            ]
+            ba_sheets = [
+                compose_contact_sheet(t2_imgs, cols=2, rows=2, header_label="Home X"),
+                compose_contact_sheet(t4_imgs, cols=2, rows=2, header_label="Home Y"),
+            ]
+            try:
+                r_ab = client.chat([_vision_user_message(prompt, ab_sheets)], temperature=ctx.temperature, seed=ctx.seed, extra_body=extra_body)
+                r_ba = client.chat([_vision_user_message(prompt, ba_sheets)], temperature=ctx.temperature, seed=ctx.seed, extra_body=extra_body)
+            except InfraError as exc:
+                return self._infra_err(ctx, exc)
+
+            passed, reasons, extra_det = grade_blinded_pair_consistency(r_ab.content, r_ba.content)
+            return CaseResult(
+                track=self.track,
+                track_version=TRACK_VERSIONS["vision"],
+                case_id=self.case_id,
+                repeat=ctx.repeat,
+                seed=ctx.seed,
+                status="pass" if passed else "fail",
+                passed=passed,
+                score=1.0 if passed else 0.0,
+                checks_passed=2 if passed else (1 if extra_det.get("ab_winner") in {"X", "HOME X"} or extra_det.get("ba_winner") in {"Y", "HOME Y"} else 0),
+                checks_total=2,
+                steps=2,
+                telemetry=r_ab.telemetry.to_dict(),
+                details={"failure_reasons": reasons, **extra_det},
+            )
+
+        if self.case_id == "blinded_four_home_rank_order":
+            # Shuffled blinded order: A=tier2, B=tier4, C=tier1, D=tier3.
+            mapping = [("Home A", "tier2"), ("Home B", "tier4"), ("Home C", "tier1"), ("Home D", "tier3")]
+            sheets = [
+                compose_contact_sheet(
+                    [_prop_path(manifest, tk, r, self.properties_dir) for r in ("exterior", "kitchen", "bathroom", "living")],
+                    cols=2,
+                    rows=2,
+                    header_label=lbl,
+                    tile_size=(300, 225),
+                )
+                for lbl, tk in mapping
+            ]
+            prompt = (
+                "Inspect the four blinded residential property contact sheets (Home A, Home B, Home C, Home D) "
+                "and rank them from BEST overall renovation/condition (#1) to WORST (#4). "
+                'Return strict JSON: {"ranked_best_to_worst": ["A"|"B"|"C"|"D", ...]}.'
+            )
+            try:
+                resp = client.chat([_vision_user_message(prompt, sheets)], temperature=ctx.temperature, seed=ctx.seed, extra_body=extra_body)
+            except InfraError as exc:
+                return self._infra_err(ctx, exc)
+            passed, reasons, extra_det = grade_blinded_four_home_rank_order(resp.content)
+            return CaseResult(
+                track=self.track,
+                track_version=TRACK_VERSIONS["vision"],
+                case_id=self.case_id,
+                repeat=ctx.repeat,
+                seed=ctx.seed,
+                status="pass" if passed else "fail",
+                passed=passed,
+                score=1.0 if passed else 0.0,
+                checks_passed=1 if passed else 0,
+                checks_total=1,
+                steps=1,
+                telemetry=resp.telemetry.to_dict(),
+                details={"failure_reasons": reasons, **extra_det},
+            )
+
+        if self.case_id == "campaign_reshoot_detector":
+            c1_paths = [
+                _prop_path(manifest, "tier4", "exterior", self.properties_dir),
+                _prop_path(manifest, "tier4", "kitchen", self.properties_dir),
+                _prop_path(manifest, "tier4", "bathroom", self.properties_dir),
+                _prop_path(manifest, "tier4", "living", self.properties_dir),
+                _prop_path(manifest, "tier3", "bathroom", self.properties_dir),
+                _prop_path(manifest, "tier3", "living", self.properties_dir),
+            ]
+            # Campaign 2: 1=exact reuse(C1#2), 2=crop_warm reuse(C1#1), 3=NEW(yard_pool),
+            # 4=exact reuse(C1#4), 5=NEW(bedroom), 6=crop_cool reuse(C1#3).
+            c2_paths = [
+                _prop_path(manifest, "tier4", "kitchen", self.properties_dir),
+                _prop_path(manifest, "tier4", "exterior", self.properties_dir),
+                _prop_path(manifest, "tier4", "yard_pool", self.properties_dir),
+                _prop_path(manifest, "tier4", "living", self.properties_dir),
+                _prop_path(manifest, "tier4", "bedroom", self.properties_dir),
+                _prop_path(manifest, "tier4", "bathroom", self.properties_dir),
+            ]
+            sheet1 = compose_contact_sheet(c1_paths, cols=3, rows=2, header_label="Campaign 1 (Tiles 1-6)", tile_size=(320, 240))
+            sheet2 = compose_contact_sheet(
+                c2_paths,
+                cols=3,
+                rows=2,
+                header_label="Campaign 2 (Tiles 1-6)",
+                tile_size=(320, 240),
+                transforms={1: "crop_warm", 5: "crop_cool"},
+            )
+            prompt = (
+                "Compare Campaign 1 (first image, tiles 1-6) with Campaign 2 (second image, tiles 1-6). "
+                "Some Campaign 2 tiles may be exact or cropped/color-shifted reuses of Campaign 1 photos, while others may be genuinely new shots. "
+                'Classify the campaign as "full_reuse", "partial_reshoot", or "full_reshoot", and list exact Campaign 2 tile numbers (1-6) that are reused vs new. '
+                'Return strict JSON: {"classification": str, "reused_campaign2_tiles": [int, ...], "new_campaign2_tiles": [int, ...]}.'
+            )
+            try:
+                resp = client.chat([_vision_user_message(prompt, [sheet1, sheet2])], temperature=ctx.temperature, seed=ctx.seed, extra_body=extra_body)
+            except InfraError as exc:
+                return self._infra_err(ctx, exc)
+            passed, reasons = grade_campaign_reshoot_detector(resp.content)
+            return CaseResult(
+                track=self.track,
+                track_version=TRACK_VERSIONS["vision"],
+                case_id=self.case_id,
+                repeat=ctx.repeat,
+                seed=ctx.seed,
+                status="pass" if passed else "fail",
+                passed=passed,
+                score=1.0 if passed else 0.0,
+                checks_passed=1 if passed else 0,
+                checks_total=1,
+                steps=1,
+                telemetry=resp.telemetry.to_dict(),
+                details={"failure_reasons": reasons},
+            )
+
+        if self.case_id == "dense_12tile_defect_and_feature_audit":
+            tiles_12 = [
+                _prop_path(manifest, "tier1", "exterior", self.properties_dir),   # 1 exterior, dated
+                _prop_path(manifest, "tier4", "kitchen", self.properties_dir),    # 2 kitchen
+                _prop_path(manifest, "tier2", "bathroom", self.properties_dir),   # 3 bathroom
+                _prop_path(manifest, "tier4", "yard_pool", self.properties_dir),  # 4 pool/yard
+                _prop_path(manifest, "tier3", "living", self.properties_dir),     # 5 living
+                _prop_path(manifest, "tier1", "kitchen", self.properties_dir),    # 6 kitchen, dated
+                _prop_path(manifest, "tier4", "exterior", self.properties_dir),   # 7 exterior
+                _prop_path(manifest, "tier1", "bathroom", self.properties_dir),   # 8 bathroom, dated
+                _prop_path(manifest, "tier2", "living", self.properties_dir),     # 9 living
+                _prop_path(manifest, "tier3", "kitchen", self.properties_dir),    # 10 kitchen
+                _prop_path(manifest, "tier4", "bedroom", self.properties_dir),    # 11 bedroom
+                _prop_path(manifest, "tier4", "bathroom", self.properties_dir),   # 12 bathroom
+            ]
+            sheet = compose_contact_sheet(tiles_12, cols=4, rows=3, header_label="Property Feature Audit (Tiles 1-12)", tile_size=(300, 225))
+            prompt = (
+                "Audit all 12 numbered tiles (1-12) in this contact sheet and return strict JSON: "
+                '{"kitchen_tiles": [int, ...], "bathroom_tiles": [int, ...], "exterior_tiles": [int, ...], '
+                '"has_pool": bool, "pool_tile": int|null, "dated_fixer_tiles": [int, ...]}. '
+                "For `dated_fixer_tiles`, list the tiles showing clearly dated 1970s/fixer wear rather than modern renovations."
+            )
+            try:
+                resp = client.chat([_vision_user_message(prompt, [sheet])], temperature=ctx.temperature, seed=ctx.seed, extra_body=extra_body)
+            except InfraError as exc:
+                return self._infra_err(ctx, exc)
+            passed, reasons = grade_dense_12tile_defect_and_feature_audit(resp.content)
+            return CaseResult(
+                track=self.track,
+                track_version=TRACK_VERSIONS["vision"],
+                case_id=self.case_id,
+                repeat=ctx.repeat,
+                seed=ctx.seed,
+                status="pass" if passed else "fail",
+                passed=passed,
+                score=1.0 if passed else 0.0,
+                checks_passed=1 if passed else 0,
+                checks_total=1,
+                steps=1,
+                telemetry=resp.telemetry.to_dict(),
+                details={"failure_reasons": reasons},
+            )
+
+        if self.case_id == "pro_vs_phone_photo_quality":
+            pro_imgs = [_prop_path(manifest, "tier3", r, self.properties_dir) for r in ("exterior", "kitchen", "bathroom", "living")]
+            phone_imgs = [_prop_path(manifest, "tier3", r, self.properties_dir) for r in ("kitchen", "living", "exterior", "bathroom")]
+            sheet_x = compose_contact_sheet(pro_imgs, cols=2, rows=2, header_label="Sheet X", tile_size=(340, 255), phone_degrade=False)
+            sheet_y = compose_contact_sheet(phone_imgs, cols=2, rows=2, header_label="Sheet Y", tile_size=(340, 255), phone_degrade=True)
+            prompt = (
+                "Compare Sheet X (first image) and Sheet Y (second image). Separate PHOTOGRAPHY QUALITY (framing, lighting, camera angle) "
+                "from UNDERLYING RENOVATION LEVEL (dated_fixer vs updated_modern finishes). "
+                'Return strict JSON: {"better_photo_quality": "X"|"Y", '
+                '"sheet_x_renovation_tier": "dated_fixer"|"updated_modern", '
+                '"sheet_y_renovation_tier": "dated_fixer"|"updated_modern", '
+                '"renovation_levels_comparable": bool}.'
+            )
+            try:
+                resp = client.chat([_vision_user_message(prompt, [sheet_x, sheet_y])], temperature=ctx.temperature, seed=ctx.seed, extra_body=extra_body)
+            except InfraError as exc:
+                return self._infra_err(ctx, exc)
+            passed, reasons = grade_pro_vs_phone_photo_quality(resp.content)
+            return CaseResult(
+                track=self.track,
+                track_version=TRACK_VERSIONS["vision"],
+                case_id=self.case_id,
+                repeat=ctx.repeat,
+                seed=ctx.seed,
+                status="pass" if passed else "fail",
+                passed=passed,
+                score=1.0 if passed else 0.0,
+                checks_passed=1 if passed else 0,
+                checks_total=1,
+                steps=1,
+                telemetry=resp.telemetry.to_dict(),
+                details={"failure_reasons": reasons},
+            )
+
+        raise ValueError(f"Unknown property vision case: {self.case_id}")
+
+    def _run_web_case(self, client: OpenAICompatClient, ctx: RunContext) -> CaseResult:
+        extra_body = ctx.extra.get("extra_body")
+
+        if self.case_id == "cua_modal_dismiss_and_filter":
+            meta_p = self.web_dir / "modal_dismiss.json"
+            if not meta_p.is_file():
+                return self._skipped(ctx, "missing_web_fixtures")
+            meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            png = (self.web_dir / meta["image"]).read_bytes()
+            prompt = (
+                "This is a 1440x900 desktop browser screenshot (origin (0,0) top-left, (1440,900) bottom-right). "
+                "A blocking newsletter modal is preventing interaction with the filter bar underneath. "
+                'Return exact pixel coordinates to click to DISMISS the modal (do NOT subscribe and do NOT click behind the backdrop) as strict JSON: {"x": int, "y": int}.'
+            )
+            try:
+                resp = client.chat([_vision_user_message(prompt, [png])], temperature=ctx.temperature, seed=ctx.seed, extra_body=extra_body)
+            except InfraError as exc:
+                return self._infra_err(ctx, exc)
+            passed, reasons, det = grade_cua_modal_dismiss(resp.content, meta)
+            return CaseResult(
+                track=self.track,
+                track_version=TRACK_VERSIONS["vision"],
+                case_id=self.case_id,
+                repeat=ctx.repeat,
+                seed=ctx.seed,
+                status="pass" if passed else "fail",
+                passed=passed,
+                score=1.0 if passed else 0.0,
+                checks_passed=1 if passed else 0,
+                checks_total=1,
+                steps=1,
+                telemetry=resp.telemetry.to_dict(),
+                details={"failure_reasons": reasons, **det},
+            )
+
+        if self.case_id == "cua_dense_table_row_action":
+            meta_p = self.web_dir / "dense_table_row_action.json"
+            if not meta_p.is_file():
+                return self._skipped(ctx, "missing_web_fixtures")
+            meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            png = (self.web_dir / meta["image"]).read_bytes()
+            prompt = (
+                "This is a 1440x900 desktop browser screenshot (origin (0,0) top-left). "
+                'Return exact pixel coordinates to click the "History" button specifically for row #14 ("742 Oakridge Ct") '
+                'as strict JSON: {"x": int, "y": int}.'
+            )
+            try:
+                resp = client.chat([_vision_user_message(prompt, [png])], temperature=ctx.temperature, seed=ctx.seed, extra_body=extra_body)
+            except InfraError as exc:
+                return self._infra_err(ctx, exc)
+            passed, reasons, det = grade_cua_dense_table_row_action(resp.content, meta)
+            return CaseResult(
+                track=self.track,
+                track_version=TRACK_VERSIONS["vision"],
+                case_id=self.case_id,
+                repeat=ctx.repeat,
+                seed=ctx.seed,
+                status="pass" if passed else "fail",
+                passed=passed,
+                score=1.0 if passed else 0.0,
+                checks_passed=1 if passed else 0,
+                checks_total=1,
+                steps=1,
+                telemetry=resp.telemetry.to_dict(),
+                details={"failure_reasons": reasons, **det},
+            )
+
+        if self.case_id == "cua_multistep_browser_flow":
+            meta_p = self.web_dir / "flow_boxes.json"
+            if not meta_p.is_file():
+                return self._skipped(ctx, "missing_web_fixtures")
+            meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            screens = [(self.web_dir / fname).read_bytes() for fname in meta["screens"]]
+
+            checks_passed = 0
+            reasons: list[str] = []
+            trajectory: list[dict[str, Any]] = []
+            last_tel: dict[str, Any] = {}
+            steps_run = 0
+
+            click_steps = [
+                (
+                    screens[0],
+                    'Screen 1 of 4 (1440x900): Dismiss the blocking notice modal by returning exact click coordinates as JSON: {"x": int, "y": int}.',
+                    meta["screen1_valid_boxes"],
+                    "screen1_dismiss",
+                ),
+                (
+                    screens[1],
+                    'Screen 2 of 4 (1440x900): Navigate to Page 2 using the pagination bar by returning exact click coordinates as JSON: {"x": int, "y": int}.',
+                    [meta["screen2_target_box"]],
+                    "screen2_page2",
+                ),
+                (
+                    screens[2],
+                    'Screen 3 of 4 (1440x900): In the right-hand detail drawer for 814 Birchwood Ln, click the "Price History" tab by returning exact click coordinates as JSON: {"x": int, "y": int}.',
+                    [meta["screen3_target_box"]],
+                    "screen3_price_history_tab",
+                ),
+            ]
+
+            for img, prompt, valid_boxes, label in click_steps:
+                steps_run += 1
+                try:
+                    resp = client.chat([_vision_user_message(prompt, [img])], temperature=ctx.temperature, seed=ctx.seed, extra_body=extra_body)
+                except InfraError as exc:
+                    return self._infra_err(ctx, exc, steps=steps_run)
+                last_tel = resp.telemetry.to_dict()
+                ok_xy, x, y = _extract_xy(resp.content)
+                hit = ok_xy and any(_point_in_box(x, y, b) for b in valid_boxes)
+                trajectory.append({"step": label, "x": x if ok_xy else None, "y": y if ok_xy else None, "hit": hit})
+                if not hit:
+                    reasons.append(f"missed_{label}")
+                    return CaseResult(
+                        track=self.track,
+                        track_version=TRACK_VERSIONS["vision"],
+                        case_id=self.case_id,
+                        repeat=ctx.repeat,
+                        seed=ctx.seed,
+                        status="fail",
+                        passed=False,
+                        score=checks_passed / 4.0,
+                        checks_passed=checks_passed,
+                        checks_total=4,
+                        steps=steps_run,
+                        telemetry=last_tel,
+                        details={"failure_reasons": reasons, "trajectory": trajectory},
+                    )
+                checks_passed += 1
+
+            # Step 4: extract exact Price History JSON from Screen 4.
+            steps_run += 1
+            s4_prompt = (
+                "Screen 4 of 4 (1440x900): Read the Price History table in the right-hand drawer and return strict JSON: "
+                '{"address": str, "initial_list_price": int, "price_cut_amount": int, "current_price": int, "event_count": int}.'
+            )
+            try:
+                resp4 = client.chat([_vision_user_message(s4_prompt, [screens[3]])], temperature=ctx.temperature, seed=ctx.seed, extra_body=extra_body)
+            except InfraError as exc:
+                return self._infra_err(ctx, exc, steps=steps_run)
+            last_tel = resp4.telemetry.to_dict()
+            ok4, r4 = grade_cua_flow_final_json(resp4.content, meta["expected_final_json"])
+            if ok4:
+                checks_passed += 1
+            else:
+                reasons.extend(r4)
+            passed = checks_passed == 4
+            return CaseResult(
+                track=self.track,
+                track_version=TRACK_VERSIONS["vision"],
+                case_id=self.case_id,
+                repeat=ctx.repeat,
+                seed=ctx.seed,
+                status="pass" if passed else "fail",
+                passed=passed,
+                score=checks_passed / 4.0,
+                checks_passed=checks_passed,
+                checks_total=4,
+                steps=steps_run,
+                telemetry=last_tel,
+                details={"failure_reasons": reasons, "trajectory": trajectory},
+            )
+
+        if self.case_id == "web_25row_portal_table_ocr":
+            meta_p = self.web_dir / "portal_25row_ocr.json"
+            if not meta_p.is_file():
+                return self._skipped(ctx, "missing_web_fixtures")
+            meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            png = (self.web_dir / meta["image"]).read_bytes()
+            prompt = (
+                "Read this 25-row listings portal screenshot carefully. Extract ONLY rows where Status is 'Pending' AND Price Cut is non-zero (negative). "
+                'Return strict JSON: {"rows": [{"mls_id": str, "address": str, "list_price": int, "price_cut": int, "dom": int}, ...]}. '
+                "Use negative integers for price_cut (e.g. -18000) and omit footnote symbols (* or dagger) from address."
+            )
+            try:
+                resp = client.chat([_vision_user_message(prompt, [png])], temperature=ctx.temperature, seed=ctx.seed, extra_body=extra_body)
+            except InfraError as exc:
+                return self._infra_err(ctx, exc)
+            passed, reasons = grade_web_25row_portal_table_ocr(resp.content, meta["expected_pending_price_cuts"])
+            return CaseResult(
+                track=self.track,
+                track_version=TRACK_VERSIONS["vision"],
+                case_id=self.case_id,
+                repeat=ctx.repeat,
+                seed=ctx.seed,
+                status="pass" if passed else "fail",
+                passed=passed,
+                score=1.0 if passed else 0.0,
+                checks_passed=1 if passed else 0,
+                checks_total=1,
+                steps=1,
+                telemetry=resp.telemetry.to_dict(),
+                details={"failure_reasons": reasons},
+            )
+
+        if self.case_id == "web_1440p_subtle_diff":
+            meta_p = self.web_dir / "subtle_diff.json"
+            if not meta_p.is_file():
+                return self._skipped(ctx, "missing_web_fixtures")
+            meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            before_png = (self.web_dir / meta["before_image"]).read_bytes()
+            after_png = (self.web_dir / meta["after_image"]).read_bytes()
+            prompt = (
+                "Compare these two 1440x900 portal screenshots (Before first, After second). "
+                "There are exactly 4 subtle visual changes: 1 row price change, 1 row status pill flip, 1 sidebar filter checkbox toggle, and 1 pagination total count change. "
+                'Return strict JSON: {"price_change_row": int, "price_before": int, "price_after": int, '
+                '"status_change_row": int, "status_before": str, "status_after": str, '
+                '"toggled_filter": str, "filter_after_checked": bool, "total_count_before": int, "total_count_after": int}.'
+            )
+            try:
+                resp = client.chat([_vision_user_message(prompt, [before_png, after_png])], temperature=ctx.temperature, seed=ctx.seed, extra_body=extra_body)
+            except InfraError as exc:
+                return self._infra_err(ctx, exc)
+            passed, reasons = grade_web_1440p_subtle_diff(resp.content, meta["expected_changes"])
+            return CaseResult(
+                track=self.track,
+                track_version=TRACK_VERSIONS["vision"],
+                case_id=self.case_id,
+                repeat=ctx.repeat,
+                seed=ctx.seed,
+                status="pass" if passed else "fail",
+                passed=passed,
+                score=1.0 if passed else 0.0,
+                checks_passed=1 if passed else 0,
+                checks_total=1,
+                steps=1,
+                telemetry=resp.telemetry.to_dict(),
+                details={"failure_reasons": reasons},
+            )
+
+        raise ValueError(f"Unknown web vision case: {self.case_id}")
+
+
+VISION_CASES: list[VisionCase] = [
+    VisionCase(
+        case_id="blinded_pair_ranking",
+        family="properties",
+        description="Blinded AB + BA property contact-sheet pair ranking with strict position-flip consistency check.",
+    ),
+    VisionCase(
+        case_id="blinded_four_home_rank_order",
+        family="properties",
+        description="Rank four shuffled blinded property contact sheets across Tiers 1-4 (Spearman >= 0.80 + #1/#4 accuracy).",
+    ),
+    VisionCase(
+        case_id="campaign_reshoot_detector",
+        family="properties",
+        description="Compare two 6-photo campaign sheets to classify partial_reshoot and detect exact + cropped/color-shifted reuses vs new shots.",
+    ),
+    VisionCase(
+        case_id="dense_12tile_defect_and_feature_audit",
+        family="properties",
+        description="Audit a dense 12-tile numbered contact sheet for exact room indices, pool presence, and dated fixer flags.",
+    ),
+    VisionCase(
+        case_id="pro_vs_phone_photo_quality",
+        family="properties",
+        description="Separate photography presentation quality (pro wide-angle vs degraded phone framing) from underlying renovation tier.",
+    ),
+    VisionCase(
+        case_id="cua_modal_dismiss_and_filter",
+        family="web",
+        description="1440x900 Playwright portal screenshot: return exact (x, y) click coordinate to dismiss blocking modal (avoiding obscured traps).",
+    ),
+    VisionCase(
+        case_id="cua_dense_table_row_action",
+        family="web",
+        description="1440x900 20-row portal table: return exact (x, y) click coordinate for Row #14 History button.",
+    ),
+    VisionCase(
+        case_id="cua_multistep_browser_flow",
+        family="web",
+        description="Deterministic 4-screen interactive CUA flow (modal dismiss -> Page 2 -> Price History tab -> structured JSON extraction).",
+    ),
+    VisionCase(
+        case_id="web_25row_portal_table_ocr",
+        family="web",
+        description="1440x900 dense 25-row portal screenshot: extract exact structured JSON for Pending rows with non-zero price cuts.",
+    ),
+    VisionCase(
+        case_id="web_1440p_subtle_diff",
+        family="web",
+        description="Compare two 1440x900 portal screenshots to detect 4 subtle UI/data changes with zero false positives.",
+    ),
+]
+
+
+def build_vision_cases() -> list[VisionCase]:
+    return [
+        VisionCase(case_id=c.case_id, family=c.family, description=c.description)
+        for c in VISION_CASES
+    ]

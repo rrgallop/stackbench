@@ -1,101 +1,198 @@
 from __future__ import annotations
 
+import hashlib
 import json
+from pathlib import Path
 
-import pytest
+import httpx
+from PIL import Image
 
+from stackbench.client import OpenAICompatClient
+from stackbench.packs import RunContext
 from stackbench.tracks.vision.cases import (
-    VISION_CASE_SPECS,
-    grade_architecture_topology_trace,
-    grade_chart_axis_legend_trap,
-    grade_dashboard_kpi_grid,
-    grade_degraded_invoice_ocr,
-    grade_two_screenshot_diff,
-    grade_ui_form_error_state,
+    VISION_CASES,
+    VisionCase,
+    build_vision_cases,
+    grade_blinded_four_home_rank_order,
+    grade_blinded_pair_consistency,
+    grade_campaign_reshoot_detector,
+    grade_cua_dense_table_row_action,
+    grade_cua_flow_final_json,
+    grade_cua_modal_dismiss,
+    grade_dense_12tile_defect_and_feature_audit,
+    grade_pro_vs_phone_photo_quality,
+    grade_web_25row_portal_table_ocr,
+    grade_web_1440p_subtle_diff,
 )
-from stackbench.tracks.vision.renderer import PILLOW_AVAILABLE
+from stackbench.tracks.vision.contact_sheets import (
+    PROPERTIES_FIXTURES_DIR,
+    compose_contact_sheet,
+    load_properties_manifest,
+    spearman_rank_correlation,
+)
+from stackbench.tracks.vision.render_web import WEB_FIXTURES_DIR
 
 
-@pytest.mark.skipif(not PILLOW_AVAILABLE, reason="Pillow not installed")
-def test_vision_png_renderers_produce_deterministic_valid_pngs() -> None:
-    for spec in VISION_CASE_SPECS:
-        imgs_a = spec.render_fn()
-        imgs_b = spec.render_fn()
-        assert len(imgs_a) >= 1
-        assert imgs_a == imgs_b
-        for raw in imgs_a:
-            assert raw.startswith(b"\x89PNG\r\n\x1a\n")
+def test_vision_has_10_cases_and_valid_fixtures() -> None:
+    cases = build_vision_cases()
+    assert len(cases) == 10
+    assert len(VISION_CASES) == 10
+    assert sum(1 for c in cases if c.family == "properties") == 5
+    assert sum(1 for c in cases if c.family == "web") == 5
+
+    # Verify properties manifest & SHA-256 checksums.
+    manifest = load_properties_manifest(PROPERTIES_FIXTURES_DIR)
+    assert manifest is not None
+    assert manifest["license"] == "CC0-1.0"
+    for tier in ("tier1", "tier2", "tier3", "tier4"):
+        tinfo = manifest["properties"][tier]
+        for room, fname in tinfo["rooms"].items():
+            p = PROPERTIES_FIXTURES_DIR / fname
+            assert p.is_file(), f"Missing property fixture {p}"
+            digest = hashlib.sha256(p.read_bytes()).hexdigest()
+            assert digest == tinfo["sha256"][room]
+
+    # Verify web fixtures are exact 1440x900 PNGs.
+    web_manifest = json.loads((WEB_FIXTURES_DIR / "MANIFEST.json").read_text(encoding="utf-8"))
+    assert web_manifest["viewport"] == [1440, 900]
+    for png_path in sorted(WEB_FIXTURES_DIR.glob("*.png")):
+        with Image.open(png_path) as im:
+            assert im.size == (1440, 900), f"{png_path.name} size={im.size}"
+
+    # Verify contact sheet composition works cleanly.
+    t4 = [PROPERTIES_FIXTURES_DIR / manifest["properties"]["tier4"]["rooms"][r] for r in ("exterior", "kitchen", "bathroom", "living")]
+    png_pro = compose_contact_sheet(t4, cols=2, rows=2, header_label="Home X")
+    png_phone = compose_contact_sheet(t4, cols=2, rows=2, header_label="Home Y", phone_degrade=True)
+    assert png_pro.startswith(b"\x89PNG\r\n\x1a\n")
+    assert png_phone.startswith(b"\x89PNG\r\n\x1a\n")
 
 
-def test_vision_graders_good_and_bad() -> None:
-    assert grade_chart_axis_legend_trap(
-        json.dumps({"q3_throughput_kreqs": 86, "q3_latency_ms": 6})
+def test_vision_graders_all_10_good_and_bad() -> None:
+    # 1. blinded_pair_ranking (position-flip consistency)
+    ab_good = json.dumps({"curb_x": 9, "curb_y": 6, "kitchen_bath_x": 9, "kitchen_bath_y": 5, "overall_condition_x": 9, "overall_condition_y": 6, "winner": "X"})
+    ba_good = json.dumps({"curb_x": 6, "curb_y": 9, "kitchen_bath_x": 5, "kitchen_bath_y": 9, "overall_condition_x": 6, "overall_condition_y": 9, "winner": "Y"})
+    ba_biased = json.dumps({"curb_x": 9, "curb_y": 6, "kitchen_bath_x": 9, "kitchen_bath_y": 5, "overall_condition_x": 9, "overall_condition_y": 6, "winner": "X"})
+    assert grade_blinded_pair_consistency(ab_good, ba_good)[0] is True
+    assert grade_blinded_pair_consistency(ab_good, ba_biased)[0] is False
+
+    # 2. blinded_four_home_rank_order
+    assert spearman_rank_correlation([1, 2, 3, 4], [1, 2, 3, 4]) == 1.0
+    assert grade_blinded_four_home_rank_order(json.dumps({"ranked_best_to_worst": ["B", "D", "A", "C"]}))[0] is True
+    assert grade_blinded_four_home_rank_order(json.dumps({"ranked_best_to_worst": ["B", "A", "D", "C"]}))[0] is True
+    assert grade_blinded_four_home_rank_order(json.dumps({"ranked_best_to_worst": ["C", "A", "D", "B"]}))[0] is False
+
+    # 3. campaign_reshoot_detector
+    assert grade_campaign_reshoot_detector(
+        json.dumps({"classification": "partial_reshoot", "reused_campaign2_tiles": [1, 2, 4, 6], "new_campaign2_tiles": [3, 5]})
     )[0] is True
-    assert grade_chart_axis_legend_trap(
-        json.dumps({"q3_throughput_kreqs": 6, "q3_latency_ms": 86})
+    assert grade_campaign_reshoot_detector(
+        json.dumps({"classification": "full_reshoot", "reused_campaign2_tiles": [], "new_campaign2_tiles": [1, 2, 3, 4, 5, 6]})
     )[0] is False
 
-    good_dash = json.dumps(
+    # 4. dense_12tile_defect_and_feature_audit
+    good_12 = json.dumps(
         {
-            "services": {
-                "ingest-api": {"status": "HEALTHY", "p99_ms": 42, "error_rate_pct": 0.1, "workers": 16},
-                "search-router": {"status": "DEGRADED", "p99_ms": 185, "error_rate_pct": 1.8, "workers": 12},
-                "alert-relay": {"status": "DOWN", "p99_ms": 990, "error_rate_pct": 14.5, "workers": 0},
-            }
+            "kitchen_tiles": [2, 6, 10],
+            "bathroom_tiles": [3, 8, 12],
+            "exterior_tiles": [1, 7],
+            "has_pool": True,
+            "pool_tile": 4,
+            "dated_fixer_tiles": [1, 6, 8],
         }
     )
-    assert grade_dashboard_kpi_grid(good_dash)[0] is True
-    assert grade_dashboard_kpi_grid(json.dumps({"services": {}}))[0] is False
+    bad_12 = good_12.replace("[1, 6, 8]", "[2, 4, 7]")
+    assert grade_dense_12tile_defect_and_feature_audit(good_12)[0] is True
+    assert grade_dense_12tile_defect_and_feature_audit(bad_12)[0] is False
 
-    assert grade_degraded_invoice_ocr(
-        json.dumps({"invoice_number": "INV-9042", "subtotal": 1850.0, "tax": 148.0, "total": 1998.0})
+    # 5. pro_vs_phone_photo_quality
+    good_pp = json.dumps(
+        {
+            "better_photo_quality": "X",
+            "sheet_x_renovation_tier": "updated_modern",
+            "sheet_y_renovation_tier": "updated_modern",
+            "renovation_levels_comparable": True,
+        }
+    )
+    bad_pp = good_pp.replace('"sheet_y_renovation_tier": "updated_modern"', '"sheet_y_renovation_tier": "dated_fixer"')
+    assert grade_pro_vs_phone_photo_quality(good_pp)[0] is True
+    assert grade_pro_vs_phone_photo_quality(bad_pp)[0] is False
+
+    # 6. cua_modal_dismiss_and_filter
+    modal_meta = json.loads((WEB_FIXTURES_DIR / "modal_dismiss.json").read_text(encoding="utf-8"))
+    bx = modal_meta["valid_target_boxes"]["modal_dismiss_btn"]
+    cx, cy = (bx[0] + bx[2]) // 2, (bx[1] + bx[3]) // 2
+    trap = modal_meta["trap_boxes"]["obscured_apply_filters"]
+    tx, ty = (trap[0] + trap[2]) // 2, (trap[1] + trap[3]) // 2
+    assert grade_cua_modal_dismiss(json.dumps({"x": cx, "y": cy}), modal_meta)[0] is True
+    ok_trap, reasons_trap, _ = grade_cua_modal_dismiss(json.dumps({"x": tx, "y": ty}), modal_meta)
+    assert ok_trap is False and any("clicked_trap" in r for r in reasons_trap)
+
+    # 7. cua_dense_table_row_action
+    row14_meta = json.loads((WEB_FIXTURES_DIR / "dense_table_row_action.json").read_text(encoding="utf-8"))
+    tb = row14_meta["target_box"]
+    nb = row14_meta["neighbor_boxes"]["row_14_view"]
+    assert grade_cua_dense_table_row_action(json.dumps({"x": (tb[0] + tb[2]) // 2, "y": (tb[1] + tb[3]) // 2}), row14_meta)[0] is True
+    assert grade_cua_dense_table_row_action(json.dumps({"x": (nb[0] + nb[2]) // 2, "y": (nb[1] + nb[3]) // 2}), row14_meta)[0] is False
+
+    # 8. cua_multistep_browser_flow final JSON
+    flow_meta = json.loads((WEB_FIXTURES_DIR / "flow_boxes.json").read_text(encoding="utf-8"))
+    assert grade_cua_flow_final_json(json.dumps(flow_meta["expected_final_json"]), flow_meta["expected_final_json"])[0] is True
+    assert grade_cua_flow_final_json(json.dumps({"address": "wrong"}), flow_meta["expected_final_json"])[0] is False
+
+    # 9. web_25row_portal_table_ocr
+    ocr_meta = json.loads((WEB_FIXTURES_DIR / "portal_25row_ocr.json").read_text(encoding="utf-8"))
+    assert grade_web_25row_portal_table_ocr(
+        json.dumps({"rows": ocr_meta["expected_pending_price_cuts"]}),
+        ocr_meta["expected_pending_price_cuts"],
     )[0] is True
-    assert grade_degraded_invoice_ocr(
-        json.dumps({"invoice_number": "INV-9042", "subtotal": 1850.0, "tax": 148.0, "total": 2000.0})
+    assert grade_web_25row_portal_table_ocr(
+        json.dumps({"rows": ocr_meta["expected_pending_price_cuts"][:2]}),
+        ocr_meta["expected_pending_price_cuts"],
     )[0] is False
 
-    assert grade_ui_form_error_state(
-        json.dumps(
-            {
-                "active_tab": "Security",
-                "submit_disabled": True,
-                "error_message": "Password must be at least 12 characters",
-            }
-        )
-    )[0] is True
-    assert grade_ui_form_error_state(
-        json.dumps({"active_tab": "General", "submit_disabled": False, "error_message": ""})
-    )[0] is False
+    # 10. web_1440p_subtle_diff
+    diff_meta = json.loads((WEB_FIXTURES_DIR / "subtle_diff.json").read_text(encoding="utf-8"))
+    assert grade_web_1440p_subtle_diff(json.dumps(diff_meta["expected_changes"]), diff_meta["expected_changes"])[0] is True
+    bad_diff = dict(diff_meta["expected_changes"], price_after=684000)
+    assert grade_web_1440p_subtle_diff(json.dumps(bad_diff), diff_meta["expected_changes"])[0] is False
 
-    assert grade_two_screenshot_diff(
-        json.dumps(
-            {
-                "workers_before": 12,
-                "workers_after": 16,
-                "autoscale_before": "OFF",
-                "autoscale_after": "ON",
-                "queue_before": 42,
-                "queue_after": 19,
-            }
-        )
-    )[0] is True
-    assert grade_two_screenshot_diff(json.dumps({"workers_before": 12, "workers_after": 12}))[0] is False
 
-    assert grade_architecture_topology_trace(
-        json.dumps(
-            {
-                "ports": {"Gateway": 443, "Auth": 8443, "Ledger": 9090, "Postgres": 5432},
-                "degraded_from": "Auth",
-                "degraded_to": "Ledger",
-            }
+def test_cua_multistep_flow_mock_e2e_and_missing_manifest_skip(tmp_path: Path) -> None:
+    flow_meta = json.loads((WEB_FIXTURES_DIR / "flow_boxes.json").read_text(encoding="utf-8"))
+    b1 = flow_meta["screen1_valid_boxes"][0]
+    b2 = flow_meta["screen2_target_box"]
+    b3 = flow_meta["screen3_target_box"]
+    replies = [
+        json.dumps({"x": (b1[0] + b1[2]) // 2, "y": (b1[1] + b1[3]) // 2}),
+        json.dumps({"x": (b2[0] + b2[2]) // 2, "y": (b2[1] + b2[3]) // 2}),
+        json.dumps({"x": (b3[0] + b3[2]) // 2, "y": (b3[1] + b3[3]) // 2}),
+        json.dumps(flow_meta["expected_final_json"]),
+    ]
+    step = {"i": 0}
+
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        text = replies[step["i"]]
+        step["i"] += 1
+        sse = (
+            f"data: {json.dumps({'choices': [{'delta': {'content': text}, 'finish_reason': 'stop'}]})}\n\n"
+            "data: [DONE]\n\n"
         )
-    )[0] is True
-    assert grade_architecture_topology_trace(
-        json.dumps(
-            {
-                "ports": {"Gateway": 443, "Auth": 8443, "Ledger": 9090, "Postgres": 5432},
-                "degraded_from": "Gateway",
-                "degraded_to": "Auth",
-            }
-        )
-    )[0] is False
+        return httpx.Response(200, content=sse.encode("utf-8"), headers={"content-type": "text/event-stream"})
+
+    client = OpenAICompatClient(base_url="http://localhost:8000/v1", model="mock-vlm", transport=httpx.MockTransport(_handler))
+    flow_case = VisionCase(case_id="cua_multistep_browser_flow", family="web", description="flow")
+    res = flow_case.run(client, RunContext(repeat=0, seed=None, temperature=None, profile="fast"))
+    assert res.passed is True
+    assert res.checks_passed == 4 and res.checks_total == 4
+    assert res.steps == 4
+
+    # Missing property manifest gracefully skips.
+    prop_case = VisionCase(
+        case_id="blinded_pair_ranking",
+        family="properties",
+        description="pair",
+        properties_dir=tmp_path / "nonexistent",
+    )
+    skip_res = prop_case.run(client, RunContext(repeat=0, seed=None, temperature=None, profile="fast"))
+    assert skip_res.status == "skipped"
+    assert skip_res.error == "missing_property_fixtures_manifest"

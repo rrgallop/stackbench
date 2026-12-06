@@ -1,0 +1,41 @@
+{
+  "image": "modal_dismiss.png",
+  "viewport": [
+    1440,
+    900
+  ],
+  "valid_target_boxes": {
+    "modal_close_x": [
+      895,
+      378,
+      925,
+      408
+    ],
+    "modal_dismiss_btn": [
+      662,
+      494,
+      802,
+      522
+    ]
+  },
+  "trap_boxes": {
+    "obscured_apply_filters": [
+      16,
+      361,
+      213,
+      389
+    ],
+    "obscured_toolbar_filter": [
+      535,
+      75,
+      614,
+      103
+    ],
+    "modal_accept_btn": [
+      812,
+      494,
+      925,
+      522
+    ]
+  }
+}

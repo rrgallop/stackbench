@@ -1,0 +1,75 @@
+{
+  "license": "CC0-1.0",
+  "properties": {
+    "tier1": {
+      "condition_rank": 4,
+      "label": "dated_fixer",
+      "rooms": {
+        "bathroom": "tier1_bathroom.jpg",
+        "exterior": "tier1_exterior.jpg",
+        "kitchen": "tier1_kitchen.jpg",
+        "living": "tier1_living.jpg"
+      },
+      "sha256": {
+        "bathroom": "b0e5ac3c0c0068d71e7c97a49bdf5890642cb46e7f37f6f132f1e48da865d1f1",
+        "exterior": "9ba051e8901a7de068eaae538c612bc630b5900d66bf5233f6fef7b2c6362018",
+        "kitchen": "bd530773acd1973b61b38b061c8aaeb2deac7ec1aebf5da3ec1814c1a9b4c152",
+        "living": "b3dd29c5a663fd9a0709ecd6696944e4bdff3de65030156e087b26b41ccfbf2e"
+      }
+    },
+    "tier2": {
+      "condition_rank": 3,
+      "label": "clean_unupdated",
+      "rooms": {
+        "bathroom": "tier2_bathroom.jpg",
+        "exterior": "tier2_exterior.jpg",
+        "kitchen": "tier2_kitchen.jpg",
+        "living": "tier2_living.jpg"
+      },
+      "sha256": {
+        "bathroom": "ec0464f1ae847b20664924976df09bca356e4674f946c036a6ece84553f26baf",
+        "exterior": "944dc0bbc85573af6d4d8c7745efcc9e1ea241385b99d88ee526f411f43c12b7",
+        "kitchen": "d0e741bce16b9d6c7c27f7e78bfd9c672e71e0aa2ce63b6ff87cbf7ff581c7e8",
+        "living": "f50ba1bacd66f94eaf3f2f76880e714d283404d56c183aae6c8364270479ec71"
+      }
+    },
+    "tier3": {
+      "condition_rank": 2,
+      "label": "partially_updated",
+      "rooms": {
+        "bathroom": "tier3_bathroom.jpg",
+        "exterior": "tier3_exterior.jpg",
+        "kitchen": "tier3_kitchen.jpg",
+        "living": "tier3_living.jpg"
+      },
+      "sha256": {
+        "bathroom": "04d459578f5c653265cd7c8edce590ace353d4ea70212a016c264abfd6032db1",
+        "exterior": "767412ac3788d2607a6b21267b7f78ae2d81d3cca75bab4586cf84a6ce397a5e",
+        "kitchen": "79946d0ec2a555288f49e2723e539b9d2dac991c818fb62455e0ac22080ba248",
+        "living": "35bad5b44d6be5aa8ad055d8843e6a84bbf5ae6a17459bbf2eb6801b20e92e12"
+      }
+    },
+    "tier4": {
+      "condition_rank": 1,
+      "label": "renovated_staged",
+      "rooms": {
+        "bathroom": "tier4_bathroom.jpg",
+        "bedroom": "tier4_bedroom.jpg",
+        "exterior": "tier4_exterior.jpg",
+        "kitchen": "tier4_kitchen.jpg",
+        "living": "tier4_living.jpg",
+        "yard_pool": "tier4_yard_pool.jpg"
+      },
+      "sha256": {
+        "bathroom": "03390a584e8df7d887d15ba4b3ab9593afe5cd77daa6e2263f3e34cc6b6ee55c",
+        "bedroom": "39774de0592aa85c2f5cfd5ca5b2efcdcfb09856ecb04fec5270d61aefab31c7",
+        "exterior": "35bade0a3df155387303ea26dee52a0caede0376c6280d313a6960b4ef87623a",
+        "kitchen": "cce7cfaf9c26615334529d0337c5990f21649297912d1a8bd169c0eaf2f2fb95",
+        "living": "f55b8961c9ebeb1e1bbe3929ddbca3d52e6cdeaeed11a00e32c99a820e413f41",
+        "yard_pool": "a8b9767a156f5fa262e8ac559f5a8eca96b920726fccd9fc2c771a8d3af8e1a2"
+      }
+    }
+  },
+  "provenance": "Synthetic AI-generated cohesive same-market residential architectural photo sets (zero scraped MLS or portal photos).",
+  "schema_version": "stackbench-vision-properties/v1"
+}

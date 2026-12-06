@@ -1,8 +1,31 @@
 from stackbench.tracks.vision.cases import (
-    VISION_CASE_SPECS,
-    VisionTrackCase,
+    VISION_CASES,
+    VisionCase,
     build_vision_cases,
+    grade_blinded_four_home_rank_order,
+    grade_blinded_pair_consistency,
+    grade_campaign_reshoot_detector,
+    grade_cua_dense_table_row_action,
+    grade_cua_flow_final_json,
+    grade_cua_modal_dismiss,
+    grade_dense_12tile_defect_and_feature_audit,
+    grade_pro_vs_phone_photo_quality,
+    grade_web_25row_portal_table_ocr,
+    grade_web_1440p_subtle_diff,
 )
-from stackbench.tracks.vision.renderer import PILLOW_AVAILABLE
 
-__all__ = ["PILLOW_AVAILABLE", "VISION_CASE_SPECS", "VisionTrackCase", "build_vision_cases"]
+__all__ = [
+    "VISION_CASES",
+    "VisionCase",
+    "build_vision_cases",
+    "grade_blinded_four_home_rank_order",
+    "grade_blinded_pair_consistency",
+    "grade_campaign_reshoot_detector",
+    "grade_cua_dense_table_row_action",
+    "grade_cua_flow_final_json",
+    "grade_cua_modal_dismiss",
+    "grade_dense_12tile_defect_and_feature_audit",
+    "grade_pro_vs_phone_photo_quality",
+    "grade_web_1440p_subtle_diff",
+    "grade_web_25row_portal_table_ocr",
+]

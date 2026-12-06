@@ -1,0 +1,20 @@
+{
+  "before_image": "subtle_diff_before.png",
+  "after_image": "subtle_diff_after.png",
+  "viewport": [
+    1440,
+    900
+  ],
+  "expected_changes": {
+    "price_change_row": 11,
+    "price_before": 684000,
+    "price_after": 674000,
+    "status_change_row": 7,
+    "status_before": "Active",
+    "status_after": "Pending",
+    "toggled_filter": "Pool Only",
+    "filter_after_checked": true,
+    "total_count_before": 148,
+    "total_count_after": 147
+  }
+}

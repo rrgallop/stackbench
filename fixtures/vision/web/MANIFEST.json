@@ -1,0 +1,199 @@
+{
+  "viewport": [
+    1440,
+    900
+  ],
+  "cases": {
+    "cua_modal_dismiss_and_filter": {
+      "image": "modal_dismiss.png",
+      "viewport": [
+        1440,
+        900
+      ],
+      "valid_target_boxes": {
+        "modal_close_x": [
+          895,
+          378,
+          925,
+          408
+        ],
+        "modal_dismiss_btn": [
+          662,
+          494,
+          802,
+          522
+        ]
+      },
+      "trap_boxes": {
+        "obscured_apply_filters": [
+          16,
+          361,
+          213,
+          389
+        ],
+        "obscured_toolbar_filter": [
+          535,
+          75,
+          614,
+          103
+        ],
+        "modal_accept_btn": [
+          812,
+          494,
+          925,
+          522
+        ]
+      }
+    },
+    "cua_dense_table_row_action": {
+      "image": "dense_table_row_action.png",
+      "viewport": [
+        1440,
+        900
+      ],
+      "target_row": "#14 - 742 Oakridge Ct",
+      "target_action": "History",
+      "target_box": [
+        1202,
+        559,
+        1258,
+        579
+      ],
+      "neighbor_boxes": {
+        "row_14_view": [
+          1154,
+          559,
+          1197,
+          579
+        ],
+        "row_14_flag": [
+          1263,
+          559,
+          1304,
+          579
+        ],
+        "row_13_history": [
+          1202,
+          528,
+          1258,
+          548
+        ],
+        "row_15_history": [
+          1202,
+          590,
+          1258,
+          610
+        ]
+      }
+    },
+    "cua_multistep_browser_flow": {
+      "viewport": [
+        1440,
+        900
+      ],
+      "screens": [
+        "flow_screen1.png",
+        "flow_screen2.png",
+        "flow_screen3.png",
+        "flow_screen4.png"
+      ],
+      "screen1_valid_boxes": [
+        [
+          813,
+          484,
+          925,
+          512
+        ],
+        [
+          895,
+          388,
+          925,
+          418
+        ]
+      ],
+      "screen2_target_box": [
+        1292,
+        780,
+        1346,
+        800
+      ],
+      "screen3_target_box": [
+        1074,
+        129,
+        1176,
+        165
+      ],
+      "expected_final_json": {
+        "address": "814 Birchwood Ln",
+        "initial_list_price": 785000,
+        "price_cut_amount": 25000,
+        "current_price": 760000,
+        "event_count": 3
+      }
+    },
+    "web_25row_portal_table_ocr": {
+      "image": "portal_25row_ocr.png",
+      "viewport": [
+        1440,
+        900
+      ],
+      "expected_pending_price_cuts": [
+        {
+          "mls_id": "M-202",
+          "address": "219 Elmwood Ct",
+          "list_price": 612000,
+          "price_cut": -18000,
+          "dom": 27
+        },
+        {
+          "mls_id": "M-206",
+          "address": "618 Magnolia Ave",
+          "list_price": 659000,
+          "price_cut": -21000,
+          "dom": 44
+        },
+        {
+          "mls_id": "M-210",
+          "address": "155 Baycrest Pl",
+          "list_price": 872000,
+          "price_cut": -30000,
+          "dom": 29
+        },
+        {
+          "mls_id": "M-212",
+          "address": "377 Laurel Way",
+          "list_price": 738000,
+          "price_cut": -12000,
+          "dom": 22
+        },
+        {
+          "mls_id": "M-217",
+          "address": "832 Creekside Dr",
+          "list_price": 514500,
+          "price_cut": -15500,
+          "dom": 41
+        }
+      ]
+    },
+    "web_1440p_subtle_diff": {
+      "before_image": "subtle_diff_before.png",
+      "after_image": "subtle_diff_after.png",
+      "viewport": [
+        1440,
+        900
+      ],
+      "expected_changes": {
+        "price_change_row": 11,
+        "price_before": 684000,
+        "price_after": 674000,
+        "status_change_row": 7,
+        "status_before": "Active",
+        "status_after": "Pending",
+        "toggled_filter": "Pool Only",
+        "filter_after_checked": true,
+        "total_count_before": 148,
+        "total_count_after": 147
+      }
+    }
+  }
+}

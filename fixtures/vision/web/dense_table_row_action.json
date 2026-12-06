@@ -1,0 +1,41 @@
+{
+  "image": "dense_table_row_action.png",
+  "viewport": [
+    1440,
+    900
+  ],
+  "target_row": "#14 - 742 Oakridge Ct",
+  "target_action": "History",
+  "target_box": [
+    1202,
+    559,
+    1258,
+    579
+  ],
+  "neighbor_boxes": {
+    "row_14_view": [
+      1154,
+      559,
+      1197,
+      579
+    ],
+    "row_14_flag": [
+      1263,
+      559,
+      1304,
+      579
+    ],
+    "row_13_history": [
+      1202,
+      528,
+      1258,
+      548
+    ],
+    "row_15_history": [
+      1202,
+      590,
+      1258,
+      610
+    ]
+  }
+}
