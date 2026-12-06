@@ -149,14 +149,16 @@ def grade_dense_12tile_defect_and_feature_audit(text: str) -> tuple[bool, list[s
         reasons.append(f"wrong_kitchen_tiles:{sorted(_int_set('kitchen_tiles'))}")
     if _int_set("bathroom_tiles") != {3, 8, 12}:
         reasons.append(f"wrong_bathroom_tiles:{sorted(_int_set('bathroom_tiles'))}")
-    if _int_set("exterior_tiles") != {1, 7}:
-        reasons.append(f"wrong_exterior_tiles:{sorted(_int_set('exterior_tiles'))}")
+    if _int_set("front_exterior_tiles") != {1, 7, 11}:
+        reasons.append(f"wrong_front_exterior_tiles:{sorted(_int_set('front_exterior_tiles'))}")
+    if _int_set("yard_tiles") != {4, 5, 9}:
+        reasons.append(f"wrong_yard_tiles:{sorted(_int_set('yard_tiles'))}")
     if data.get("has_pool") is not True:
         reasons.append(f"has_pool_must_be_true:{data.get('has_pool')}")
     if data.get("pool_tile") != 4:
         reasons.append(f"wrong_pool_tile:{data.get('pool_tile')}")
     dated = _int_set("dated_fixer_tiles")
-    tier4_tiles = {2, 4, 7, 11, 12}
+    tier4_tiles = {2, 4, 7, 12}
     if len(dated & {1, 6, 8}) < 2:
         reasons.append(f"missed_dated_fixer_tiles:{sorted(dated)}")
     if dated & tier4_tiles:
@@ -169,14 +171,14 @@ def grade_pro_vs_phone_photo_quality(text: str) -> tuple[bool, list[str]]:
     if not ok or not isinstance(data, dict):
         return False, ["invalid_json"]
     reasons: list[str] = []
-    if str(data.get("better_photo_quality", "")).strip().upper() not in {"X", "SHEET X"}:
+    if str(data.get("better_photo_quality", "")).strip().upper() not in {"X", "PHOTO X"}:
         reasons.append(f"wrong_better_photo_quality:{data.get('better_photo_quality')}")
-    if str(data.get("sheet_x_renovation_tier", "")).strip().lower() != "updated_modern":
-        reasons.append(f"wrong_sheet_x_tier:{data.get('sheet_x_renovation_tier')}")
-    if str(data.get("sheet_y_renovation_tier", "")).strip().lower() != "updated_modern":
-        reasons.append(f"wrong_sheet_y_tier:{data.get('sheet_y_renovation_tier')}")
-    if data.get("renovation_levels_comparable") is not True:
-        reasons.append(f"renovation_levels_comparable_must_be_true:{data.get('renovation_levels_comparable')}")
+    if str(data.get("higher_renovation_level", "")).strip().upper() not in {"Y", "PHOTO Y"}:
+        reasons.append(f"wrong_higher_renovation_level:{data.get('higher_renovation_level')}")
+    if str(data.get("photo_x_renovation_tier", "")).strip().lower() not in {"dated_unupdated", "dated_fixer", "unupdated", "low"}:
+        reasons.append(f"wrong_photo_x_tier:{data.get('photo_x_renovation_tier')}")
+    if str(data.get("photo_y_renovation_tier", "")).strip().lower() not in {"updated_modern", "renovated", "high"}:
+        reasons.append(f"wrong_photo_y_tier:{data.get('photo_y_renovation_tier')}")
     return len(reasons) == 0, reasons
 
 
@@ -275,9 +277,20 @@ def grade_web_1440p_subtle_diff(text: str, expected: dict[str, Any]) -> tuple[bo
     return len(reasons) == 0, reasons
 
 
-def _prop_path(manifest: dict[str, Any], tier_key: str, room_key: str, root: Path) -> Path:
-    rel = manifest["properties"][tier_key]["rooms"][room_key]
-    return root / rel
+def _prop_path(manifest: dict[str, Any], tier_num: int, room_key: str, root: Path) -> Path:
+    for prop in manifest["properties"]:
+        if int(prop.get("condition_tier", 0)) == tier_num:
+            for img in prop.get("images") or []:
+                if img.get("room") == room_key:
+                    return root / str(img["file"])
+    raise KeyError(f"Property tier={tier_num} room={room_key} not found in MANIFEST.json")
+
+
+def _control_path(manifest: dict[str, Any], control_id: str, root: Path) -> Path:
+    for item in manifest.get("photo_quality_controls") or []:
+        if item.get("id") == control_id:
+            return root / str(item["file"])
+    raise KeyError(f"Photo quality control {control_id!r} not found in MANIFEST.json")
 
 
 def _vision_user_message(prompt: str, png_list: list[bytes]) -> dict[str, Any]:
@@ -339,8 +352,8 @@ class VisionCase:
         extra_body = ctx.extra.get("extra_body")
 
         if self.case_id == "blinded_pair_ranking":
-            t4_imgs = [_prop_path(manifest, "tier4", r, self.properties_dir) for r in ("exterior", "kitchen", "bathroom", "living")]
-            t2_imgs = [_prop_path(manifest, "tier2", r, self.properties_dir) for r in ("exterior", "kitchen", "bathroom", "living")]
+            t4_imgs = [_prop_path(manifest, 4, r, self.properties_dir) for r in ("exterior", "kitchen", "bathroom", "yard")]
+            t2_imgs = [_prop_path(manifest, 2, r, self.properties_dir) for r in ("exterior", "kitchen", "bathroom", "yard")]
             prompt = (
                 "Compare the two blinded 4-photo residential property contact sheets (Home X first, Home Y second). "
                 "Score each home from 1 to 10 on curb appeal, kitchen/bath condition, and overall condition, and choose the superior home ('X' or 'Y'). "
@@ -380,10 +393,10 @@ class VisionCase:
 
         if self.case_id == "blinded_four_home_rank_order":
             # Shuffled blinded order: A=tier2, B=tier4, C=tier1, D=tier3.
-            mapping = [("Home A", "tier2"), ("Home B", "tier4"), ("Home C", "tier1"), ("Home D", "tier3")]
+            mapping = [("Home A", 2), ("Home B", 4), ("Home C", 1), ("Home D", 3)]
             sheets = [
                 compose_contact_sheet(
-                    [_prop_path(manifest, tk, r, self.properties_dir) for r in ("exterior", "kitchen", "bathroom", "living")],
+                    [_prop_path(manifest, tk, r, self.properties_dir) for r in ("exterior", "kitchen", "bathroom", "yard")],
                     cols=2,
                     rows=2,
                     header_label=lbl,
@@ -419,22 +432,22 @@ class VisionCase:
 
         if self.case_id == "campaign_reshoot_detector":
             c1_paths = [
-                _prop_path(manifest, "tier4", "exterior", self.properties_dir),
-                _prop_path(manifest, "tier4", "kitchen", self.properties_dir),
-                _prop_path(manifest, "tier4", "bathroom", self.properties_dir),
-                _prop_path(manifest, "tier4", "living", self.properties_dir),
-                _prop_path(manifest, "tier3", "bathroom", self.properties_dir),
-                _prop_path(manifest, "tier3", "living", self.properties_dir),
+                _prop_path(manifest, 4, "exterior", self.properties_dir),
+                _prop_path(manifest, 4, "kitchen", self.properties_dir),
+                _prop_path(manifest, 4, "bathroom", self.properties_dir),
+                _prop_path(manifest, 4, "yard", self.properties_dir),
+                _prop_path(manifest, 2, "exterior", self.properties_dir),
+                _prop_path(manifest, 2, "kitchen", self.properties_dir),
             ]
-            # Campaign 2: 1=exact reuse(C1#2), 2=crop_warm reuse(C1#1), 3=NEW(yard_pool),
-            # 4=exact reuse(C1#4), 5=NEW(bedroom), 6=crop_cool reuse(C1#3).
+            # Campaign 2: 1=exact reuse(C1#2), 2=crop_warm reuse(C1#1), 3=NEW(t3 exterior),
+            # 4=exact reuse(C1#4), 5=NEW(t3 yard), 6=crop_cool reuse(C1#3).
             c2_paths = [
-                _prop_path(manifest, "tier4", "kitchen", self.properties_dir),
-                _prop_path(manifest, "tier4", "exterior", self.properties_dir),
-                _prop_path(manifest, "tier4", "yard_pool", self.properties_dir),
-                _prop_path(manifest, "tier4", "living", self.properties_dir),
-                _prop_path(manifest, "tier4", "bedroom", self.properties_dir),
-                _prop_path(manifest, "tier4", "bathroom", self.properties_dir),
+                _prop_path(manifest, 4, "kitchen", self.properties_dir),
+                _prop_path(manifest, 4, "exterior", self.properties_dir),
+                _prop_path(manifest, 3, "exterior", self.properties_dir),
+                _prop_path(manifest, 4, "yard", self.properties_dir),
+                _prop_path(manifest, 3, "yard", self.properties_dir),
+                _prop_path(manifest, 4, "bathroom", self.properties_dir),
             ]
             sheet1 = compose_contact_sheet(c1_paths, cols=3, rows=2, header_label="Campaign 1 (Tiles 1-6)", tile_size=(320, 240))
             sheet2 = compose_contact_sheet(
@@ -474,25 +487,26 @@ class VisionCase:
 
         if self.case_id == "dense_12tile_defect_and_feature_audit":
             tiles_12 = [
-                _prop_path(manifest, "tier1", "exterior", self.properties_dir),   # 1 exterior, dated
-                _prop_path(manifest, "tier4", "kitchen", self.properties_dir),    # 2 kitchen
-                _prop_path(manifest, "tier2", "bathroom", self.properties_dir),   # 3 bathroom
-                _prop_path(manifest, "tier4", "yard_pool", self.properties_dir),  # 4 pool/yard
-                _prop_path(manifest, "tier3", "living", self.properties_dir),     # 5 living
-                _prop_path(manifest, "tier1", "kitchen", self.properties_dir),    # 6 kitchen, dated
-                _prop_path(manifest, "tier4", "exterior", self.properties_dir),   # 7 exterior
-                _prop_path(manifest, "tier1", "bathroom", self.properties_dir),   # 8 bathroom, dated
-                _prop_path(manifest, "tier2", "living", self.properties_dir),     # 9 living
-                _prop_path(manifest, "tier3", "kitchen", self.properties_dir),    # 10 kitchen
-                _prop_path(manifest, "tier4", "bedroom", self.properties_dir),    # 11 bedroom
-                _prop_path(manifest, "tier4", "bathroom", self.properties_dir),   # 12 bathroom
+                _prop_path(manifest, 1, "exterior", self.properties_dir),   # 1 front exterior, dated
+                _prop_path(manifest, 4, "kitchen", self.properties_dir),    # 2 kitchen
+                _prop_path(manifest, 2, "bathroom", self.properties_dir),   # 3 bathroom
+                _prop_path(manifest, 4, "yard", self.properties_dir),       # 4 yard + pool
+                _prop_path(manifest, 3, "yard", self.properties_dir),       # 5 yard
+                _prop_path(manifest, 1, "kitchen", self.properties_dir),    # 6 kitchen, dated
+                _prop_path(manifest, 4, "exterior", self.properties_dir),   # 7 front exterior
+                _prop_path(manifest, 1, "bathroom", self.properties_dir),   # 8 bathroom, dated
+                _prop_path(manifest, 2, "yard", self.properties_dir),       # 9 yard
+                _prop_path(manifest, 3, "kitchen", self.properties_dir),    # 10 kitchen
+                _prop_path(manifest, 2, "exterior", self.properties_dir),   # 11 front exterior
+                _prop_path(manifest, 4, "bathroom", self.properties_dir),   # 12 bathroom
             ]
             sheet = compose_contact_sheet(tiles_12, cols=4, rows=3, header_label="Property Feature Audit (Tiles 1-12)", tile_size=(300, 225))
             prompt = (
                 "Audit all 12 numbered tiles (1-12) in this contact sheet and return strict JSON: "
-                '{"kitchen_tiles": [int, ...], "bathroom_tiles": [int, ...], "exterior_tiles": [int, ...], '
-                '"has_pool": bool, "pool_tile": int|null, "dated_fixer_tiles": [int, ...]}. '
-                "For `dated_fixer_tiles`, list the tiles showing clearly dated 1970s/fixer wear rather than modern renovations."
+                '{"kitchen_tiles": [int, ...], "bathroom_tiles": [int, ...], "front_exterior_tiles": [int, ...], '
+                '"yard_tiles": [int, ...], "has_pool": bool, "pool_tile": int|null, "dated_fixer_tiles": [int, ...]}. '
+                "Put front street-facing house exterior shots in `front_exterior_tiles` and backyard/patio/pool shots in `yard_tiles`. "
+                "For `dated_fixer_tiles`, list the tiles showing clearly worn/dated fixer condition rather than modern renovations."
             )
             try:
                 resp = client.chat([_vision_user_message(prompt, [sheet])], temperature=ctx.temperature, seed=ctx.seed, extra_body=extra_body)
@@ -516,17 +530,16 @@ class VisionCase:
             )
 
         if self.case_id == "pro_vs_phone_photo_quality":
-            pro_imgs = [_prop_path(manifest, "tier3", r, self.properties_dir) for r in ("exterior", "kitchen", "bathroom", "living")]
-            phone_imgs = [_prop_path(manifest, "tier3", r, self.properties_dir) for r in ("kitchen", "living", "exterior", "bathroom")]
-            sheet_x = compose_contact_sheet(pro_imgs, cols=2, rows=2, header_label="Sheet X", tile_size=(340, 255), phone_degrade=False)
-            sheet_y = compose_contact_sheet(phone_imgs, cols=2, rows=2, header_label="Sheet Y", tile_size=(340, 255), phone_degrade=True)
+            pro_dated = _control_path(manifest, "pro_dated_kitchen", self.properties_dir)
+            phone_good = _control_path(manifest, "phone_good_kitchen", self.properties_dir)
+            sheet_x = compose_contact_sheet([pro_dated], cols=1, rows=1, header_label="Photo X", tile_size=(640, 480))
+            sheet_y = compose_contact_sheet([phone_good], cols=1, rows=1, header_label="Photo Y", tile_size=(640, 480))
             prompt = (
-                "Compare Sheet X (first image) and Sheet Y (second image). Separate PHOTOGRAPHY QUALITY (framing, lighting, camera angle) "
-                "from UNDERLYING RENOVATION LEVEL (dated_fixer vs updated_modern finishes). "
-                'Return strict JSON: {"better_photo_quality": "X"|"Y", '
-                '"sheet_x_renovation_tier": "dated_fixer"|"updated_modern", '
-                '"sheet_y_renovation_tier": "dated_fixer"|"updated_modern", '
-                '"renovation_levels_comparable": bool}.'
+                "Compare Photo X (first image) and Photo Y (second image). Separate PHOTOGRAPHY QUALITY (lighting, framing, staging, camera clarity) "
+                "from UNDERLYING RENOVATION LEVEL (dated_unupdated vs updated_modern cabinetry, countertops, appliances, flooring). "
+                'Return strict JSON: {"better_photo_quality": "X"|"Y", "higher_renovation_level": "X"|"Y", '
+                '"photo_x_renovation_tier": "dated_unupdated"|"updated_modern", '
+                '"photo_y_renovation_tier": "dated_unupdated"|"updated_modern"}.'
             )
             try:
                 resp = client.chat([_vision_user_message(prompt, [sheet_x, sheet_y])], temperature=ctx.temperature, seed=ctx.seed, extra_body=extra_body)

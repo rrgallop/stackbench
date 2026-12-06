@@ -13,6 +13,7 @@ from stackbench import TRACK_VERSIONS
 from stackbench.client import InfraError, OpenAICompatClient
 from stackbench.packs import RunContext
 from stackbench.schema import CaseResult
+from stackbench.tracks.longctx.generator import estimate_bpe_tokens
 
 FAST_CONTEXTS = [8_192, 32_768, 65_536]
 FULL_CONTEXTS = [8_192, 16_384, 32_768, 65_536, 131_072, 262_144]
@@ -59,25 +60,24 @@ DECODE_PROMPTS: dict[str, str] = {
 
 
 def generate_nonrepeating_prefix(target_tokens: int, seed: int, nonce: str) -> str:
-    """Build deterministic non-repeating structured text sized to ~target_tokens (~4 chars/tok)."""
+    """Build deterministic non-repeating prose log text calibrated to ~target_tokens."""
     rng = random.Random(seed)
-    target_chars = max(64, target_tokens * 4)
-    chunks: list[str] = [f"SESSION_NONCE={nonce} TARGET_TOKENS={target_tokens}\n"]
-    total_chars = len(chunks[0])
+    budget = max(64, int(target_tokens) - 32)
+    chunks: list[str] = [f"Session nonce {nonce} targeting {target_tokens} tokens.\n"]
+    total_tokens = estimate_bpe_tokens(chunks[0])
     seq = 1
-    while total_chars < target_chars:
+    while total_tokens < budget:
         comp = _COMPONENTS[rng.randrange(len(_COMPONENTS))]
         reg = _REGIONS[rng.randrange(len(_REGIONS))]
         ev = _EVENTS[rng.randrange(len(_EVENTS))]
-        lat_ms = rng.randint(1, 950)
-        q_depth = rng.randint(0, 512)
-        tok_hex = f"{rng.getrandbits(32):08x}"
+        lat_ms = rng.randint(12, 950)
+        q_depth = rng.randint(1, 512)
         line = (
-            f"evt={seq:06d} region={reg} svc={comp} action={ev} "
-            f"latency_ms={lat_ms} queue={q_depth} checksum={tok_hex}\n"
+            f"Record {seq} from {reg} service {comp} reported {ev.replace('_', ' ')} "
+            f"with median latency {lat_ms} ms and queue depth {q_depth} during routine verification.\n"
         )
         chunks.append(line)
-        total_chars += len(line)
+        total_tokens += estimate_bpe_tokens(line)
         seq += 1
     return "".join(chunks)
 
@@ -105,6 +105,28 @@ class PrefillCurveCase:
             )
 
     def run(self, client: OpenAICompatClient, ctx: RunContext) -> CaseResult:
+        context_window = int(ctx.extra.get("context_window") or 0)
+        if context_window <= 0:
+            context_window = client.get_model_context_window()
+        if context_window > 0 and self.target_tokens > int(0.92 * context_window):
+            return CaseResult(
+                track=self.track,
+                track_version=TRACK_VERSIONS["perf"],
+                case_id=self.case_id,
+                repeat=ctx.repeat,
+                seed=ctx.seed,
+                status="skipped",
+                passed=False,
+                score=0.0,
+                steps=0,
+                error="exceeds_context_window",
+                details={
+                    "kind": "prefill",
+                    "target_tokens": self.target_tokens,
+                    "context_window": context_window,
+                },
+            )
+
         nonce = uuid.uuid4().hex[:12]
         prefix = generate_nonrepeating_prefix(
             self.target_tokens,

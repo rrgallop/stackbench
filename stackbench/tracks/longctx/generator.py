@@ -47,10 +47,10 @@ _CODE_EXCERPTS = (
         "```python\n"
         "def compute_window_stats(samples: list[float], limit: float) -> dict[str, float]:\n"
         "    if not samples:\n"
-        "        return {'count': 0.0, 'above_limit': 0.0, 'mean': 0.0}\n"
+        "        return {{'count': 0.0, 'above_limit': 0.0, 'mean': 0.0}}\n"
         "    ordered = sorted(samples)\n"
         "    exceeded = sum(1 for value in ordered if value > limit)\n"
-        "    return {'count': float(len(ordered)), 'above_limit': float(exceeded), 'mean': sum(ordered) / len(ordered)}\n"
+        "    return {{'count': float(len(ordered)), 'above_limit': float(exceeded), 'mean': sum(ordered) / len(ordered)}}\n"
         "```"
     ),
     (

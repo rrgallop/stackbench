@@ -154,6 +154,10 @@ def test_longctx_graders_all_7_probes_good_and_bad() -> None:
 
 
 def test_longctx_context_window_auto_skip_and_profiles() -> None:
+    for case in build_longctx_cases(profile="fast", depths=[2048]):
+        history, prompt, _tools = case._build_scenario(seed=999)
+        assert history and prompt
+
     assert len(build_longctx_cases(profile="fast")) == 14
     assert len(build_longctx_cases(profile="fast", include_long=True)) == 28
     assert len(build_longctx_cases(profile="full")) == 42

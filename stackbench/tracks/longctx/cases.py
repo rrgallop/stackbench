@@ -176,7 +176,7 @@ def _extract_history_numbers(messages: list[dict[str, Any]] | None) -> set[int]:
         content = msg.get("content")
         if not isinstance(content, str):
             continue
-        for m in re.finditer(r"\b(\d{1,3}(?:,\d{3})+|\d{4,6})\b", content):
+        for m in re.finditer(r"(?<!\d)(\d{1,3}(?:,\d{3})+|\d{4,9})(?!\d)", content):
             nums.add(int(m.group(1).replace(",", "")))
     return nums
 

@@ -40,17 +40,21 @@ def test_vision_has_10_cases_and_valid_fixtures() -> None:
     assert sum(1 for c in cases if c.family == "properties") == 5
     assert sum(1 for c in cases if c.family == "web") == 5
 
-    # Verify properties manifest & SHA-256 checksums.
+    # Verify properties manifest & SHA-256 checksums across all 4 tiers + photo quality controls.
     manifest = load_properties_manifest(PROPERTIES_FIXTURES_DIR)
     assert manifest is not None
-    assert manifest["license"] == "CC0-1.0"
-    for tier in ("tier1", "tier2", "tier3", "tier4"):
-        tinfo = manifest["properties"][tier]
-        for room, fname in tinfo["rooms"].items():
-            p = PROPERTIES_FIXTURES_DIR / fname
+    assert "CC0-1.0" in manifest["license"]
+    assert len(manifest["properties"]) == 4
+    for prop in manifest["properties"]:
+        for img in prop["images"]:
+            p = PROPERTIES_FIXTURES_DIR / img["file"]
             assert p.is_file(), f"Missing property fixture {p}"
-            digest = hashlib.sha256(p.read_bytes()).hexdigest()
-            assert digest == tinfo["sha256"][room]
+            assert hashlib.sha256(p.read_bytes()).hexdigest() == img["sha256"]
+    assert len(manifest["photo_quality_controls"]) == 2
+    for ctrl in manifest["photo_quality_controls"]:
+        p = PROPERTIES_FIXTURES_DIR / ctrl["file"]
+        assert p.is_file(), f"Missing photo quality control {p}"
+        assert hashlib.sha256(p.read_bytes()).hexdigest() == ctrl["sha256"]
 
     # Verify web fixtures are exact 1440x900 PNGs.
     web_manifest = json.loads((WEB_FIXTURES_DIR / "MANIFEST.json").read_text(encoding="utf-8"))
@@ -60,11 +64,9 @@ def test_vision_has_10_cases_and_valid_fixtures() -> None:
             assert im.size == (1440, 900), f"{png_path.name} size={im.size}"
 
     # Verify contact sheet composition works cleanly.
-    t4 = [PROPERTIES_FIXTURES_DIR / manifest["properties"]["tier4"]["rooms"][r] for r in ("exterior", "kitchen", "bathroom", "living")]
+    t4 = [PROPERTIES_FIXTURES_DIR / img["file"] for img in manifest["properties"][3]["images"]]
     png_pro = compose_contact_sheet(t4, cols=2, rows=2, header_label="Home X")
-    png_phone = compose_contact_sheet(t4, cols=2, rows=2, header_label="Home Y", phone_degrade=True)
     assert png_pro.startswith(b"\x89PNG\r\n\x1a\n")
-    assert png_phone.startswith(b"\x89PNG\r\n\x1a\n")
 
 
 def test_vision_graders_all_10_good_and_bad() -> None:
@@ -94,7 +96,8 @@ def test_vision_graders_all_10_good_and_bad() -> None:
         {
             "kitchen_tiles": [2, 6, 10],
             "bathroom_tiles": [3, 8, 12],
-            "exterior_tiles": [1, 7],
+            "front_exterior_tiles": [1, 7, 11],
+            "yard_tiles": [4, 5, 9],
             "has_pool": True,
             "pool_tile": 4,
             "dated_fixer_tiles": [1, 6, 8],
@@ -104,16 +107,23 @@ def test_vision_graders_all_10_good_and_bad() -> None:
     assert grade_dense_12tile_defect_and_feature_audit(good_12)[0] is True
     assert grade_dense_12tile_defect_and_feature_audit(bad_12)[0] is False
 
-    # 5. pro_vs_phone_photo_quality
+    # 5. pro_vs_phone_photo_quality (orthogonal controls: Photo X = pro_dated_kitchen, Photo Y = phone_good_kitchen)
     good_pp = json.dumps(
         {
             "better_photo_quality": "X",
-            "sheet_x_renovation_tier": "updated_modern",
-            "sheet_y_renovation_tier": "updated_modern",
-            "renovation_levels_comparable": True,
+            "higher_renovation_level": "Y",
+            "photo_x_renovation_tier": "dated_unupdated",
+            "photo_y_renovation_tier": "updated_modern",
         }
     )
-    bad_pp = good_pp.replace('"sheet_y_renovation_tier": "updated_modern"', '"sheet_y_renovation_tier": "dated_fixer"')
+    bad_pp = json.dumps(
+        {
+            "better_photo_quality": "X",
+            "higher_renovation_level": "X",
+            "photo_x_renovation_tier": "updated_modern",
+            "photo_y_renovation_tier": "dated_unupdated",
+        }
+    )
     assert grade_pro_vs_phone_photo_quality(good_pp)[0] is True
     assert grade_pro_vs_phone_photo_quality(bad_pp)[0] is False
 
