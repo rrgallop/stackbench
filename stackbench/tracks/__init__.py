@@ -7,6 +7,7 @@ from stackbench import TRACK_VERSIONS
 from stackbench.packs import Case, MilestoneSuite, TaskPack, load_pack_dir
 from stackbench.tracks.agent import build_agent_cases
 from stackbench.tracks.anchor import build_anchor_cases
+from stackbench.tracks.git_workflow import build_git_workflow_cases
 from stackbench.tracks.longctx import build_longctx_cases
 from stackbench.tracks.perf import build_perf_cases
 from stackbench.tracks.reso_pipeline.orchestrator import build_reso_cases
@@ -63,6 +64,7 @@ def build_registry(
         )
     )
     reg.cases.extend(build_reso_cases(profile=profile, mode=reso_mode))
+    reg.cases.extend(build_git_workflow_cases())
     reg.cases.extend(build_agent_cases())
     reg.cases.extend(build_longctx_cases(profile=profile, depths=longctx_depths))
     reg.cases.extend(build_structured_cases())

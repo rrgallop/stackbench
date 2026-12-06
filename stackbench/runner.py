@@ -19,6 +19,7 @@ PROFILE_REPEATS: dict[str, dict[str, int]] = {
     "fast": {
         "perf": 1,
         "reso_pipeline": 1,
+        "git_workflow": 1,
         "longctx": 2,
         "agent": 3,
         "structured": 3,
@@ -28,6 +29,7 @@ PROFILE_REPEATS: dict[str, dict[str, int]] = {
     "full": {
         "perf": 1,
         "reso_pipeline": 1,
+        "git_workflow": 1,
         "longctx": 3,
         "agent": 10,
         "structured": 10,
@@ -37,6 +39,7 @@ PROFILE_REPEATS: dict[str, dict[str, int]] = {
     "ab": {
         "perf": 1,
         "reso_pipeline": 3,
+        "git_workflow": 3,
         "longctx": 20,
         "agent": 20,
         "structured": 20,

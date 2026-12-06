@@ -67,6 +67,7 @@ def run_chat_loop(
     wall_timeout_s: float = 300.0,
     temperature: float | None = None,
     seed: int | None = None,
+    extra_body: dict[str, Any] | None = None,
 ) -> ChatTranscript:
     messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
     if initial_messages:
@@ -102,6 +103,7 @@ def run_chat_loop(
                     tools=tools,
                     temperature=temperature,
                     seed=seed,
+                    extra_body=extra_body,
                 )
             except InfraError as exc:
                 transcript.stop_reason = "infra_error"
