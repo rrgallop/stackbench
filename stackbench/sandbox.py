@@ -170,6 +170,7 @@ def docker_cp_dir_to_container(
                 info = tarfile.TarInfo(name=arc)
                 info.type = tarfile.DIRTYPE
                 info.mode = stat.S_IMODE(st.st_mode)
+                info.mtime = int(st.st_mtime)
                 tf.addfile(info)
             for fname in sorted(filenames):
                 if fname in excl:
@@ -182,12 +183,14 @@ def docker_cp_dir_to_container(
                     info = tarfile.TarInfo(name=arc)
                     info.type = tarfile.SYMTYPE
                     info.linkname = os.readlink(full)
+                    info.mtime = int(st.st_mtime)
                     tf.addfile(info)
                 elif stat.S_ISREG(st.st_mode):
                     data = full.read_bytes()
                     info = tarfile.TarInfo(name=arc)
                     info.size = len(data)
                     info.mode = stat.S_IMODE(st.st_mode)
+                    info.mtime = int(st.st_mtime)
                     tf.addfile(info, io.BytesIO(data))
     docker_cp_tar_to_container(container_id, buf.getvalue(), "/")
 
@@ -259,6 +262,8 @@ def docker_sync_container_dir_to_host(container_id: str, container_dir: str, hos
                 if extracted is not None:
                     target.write_bytes(extracted.read())
                     os.chmod(target, member.mode & 0o777)
+                    if member.mtime:
+                        os.utime(target, (member.mtime, member.mtime))
             elif member.issym():
                 link_target = member.linkname
                 if os.path.isabs(link_target):

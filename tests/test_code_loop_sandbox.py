@@ -139,14 +139,16 @@ def test_docker_containerized_grading_git_workflow_and_reso_pipeline(tmp_path: P
     data_dir = tmp_path / "reso_data"
     generate_dataset(data_dir, seed=42, n_properties=80)
 
-    m3_rep = grade_workspace(REFERENCE_DIR / "m3", [3], data_dir, sandbox_mode="docker")
-    assert m3_rep.returncode == 0 and m3_rep.passed == 10 and m3_rep.total == 10, (
-        f"reso M3 Docker grade failed: {m3_rep.stdout}\n{m3_rep.stderr}"
+    m6_all_rep = grade_workspace(
+        REFERENCE_DIR / "m6",
+        [1, 2, 3, 4, 5, 6],
+        data_dir,
+        is_m6_auth=True,
+        sandbox_mode="docker",
     )
-
-    m6_rep = grade_workspace(REFERENCE_DIR / "m6", [6], data_dir, is_m6_auth=True, sandbox_mode="docker")
-    assert m6_rep.returncode == 0 and m6_rep.passed == 10 and m6_rep.total == 10, (
-        f"reso M6 Docker grade failed: {m6_rep.stdout}\n{m6_rep.stderr}"
+    assert m6_all_rep.returncode == 0 and m6_all_rep.passed == 60 and m6_all_rep.total == 60, (
+        f"reso M1-M6 cumulative Docker grade failed ({m6_all_rep.passed}/{m6_all_rep.total}):\n"
+        f"{m6_all_rep.stdout}\n{m6_all_rep.stderr}"
     )
 
 
