@@ -105,8 +105,8 @@ def _render_markdown(entries: list[dict[str, Any]]) -> str:
     lines: list[str] = [
         "# StackBench Results",
         "",
-        "| Model | Hardware | Engine / Quant | Suite | Checks | Pass Rate (95% CI) | Clean % | Median TTFT (s) | Decode tok/s | Reason % | Infra Err |",
-        "|---|---|---|---|---|---|---|---|---|---|---|",
+        "| Model | Profile / Effort | Hardware | Engine / Quant | Suite | Checks | Pass Rate (95% CI) | Clean % | Median TTFT (s) | Decode tok/s | Reason % | Infra Err |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     all_tracks: list[str] = sorted(
         {t for entry in entries for t in entry["summary"]["tracks"] if t != "perf"}
@@ -132,9 +132,10 @@ def _render_markdown(entries: list[dict[str, Any]]) -> str:
         tps_str = f"{ov['median_decode_tok_s']:.1f}" if isinstance(ov.get("median_decode_tok_s"), (int, float)) else "n/a"
         rr_str = f"{ov['reasoning_token_ratio'] * 100.0:.1f}%"
         eng_quant = f"{meta.get('engine', 'n/a')} / {meta.get('quant', 'n/a')}"
+        prof_eff = f"{meta.get('profile', 'n/a')} / {meta.get('reasoning_effort', 'default')}"
         model_lbl = _model_label(meta)
         lines.append(
-            f"| {model_lbl} | {meta.get('hardware_profile', 'n/a')} | {eng_quant} "
+            f"| {model_lbl} | {prof_eff} | {meta.get('hardware_profile', 'n/a')} | {eng_quant} "
             f"| {meta.get('suite_version', 'n/a')} | {chk_str} | {pass_str} | {clean_str} | {ttft_str} | {tps_str} | {rr_str} | {ov['infra_errors']} |"
         )
 

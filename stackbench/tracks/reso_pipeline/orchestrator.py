@@ -255,19 +255,22 @@ class ResoIsolatedMilestoneCase:
 
             t_abs, t_rel = _resolve_transcript_paths(ctx, self.case_id)
             sandbox = CodingSandbox(ws, python_executable=sys.executable)
-            loop_res = run_code_loop(
-                client=client,
-                sandbox=sandbox,
-                system_prompt=SYSTEM_PROMPT,
-                user_prompt=_milestone_prompt(self.milestone, workspace_has_prior=prev_cp is not None),
-                max_steps=int(ctx.extra.get("max_steps", self.max_steps)),
-                wall_timeout_s=float(ctx.extra.get("wall_timeout_s", self.wall_timeout_s)),
-                temperature=ctx.temperature,
-                seed=ctx.seed,
-                extra_body=ctx.extra.get("extra_body"),
-                transcript_path=t_abs,
-                transcript_context={"case_id": self.case_id, "milestone": self.milestone},
-            )
+            try:
+                loop_res = run_code_loop(
+                    client=client,
+                    sandbox=sandbox,
+                    system_prompt=SYSTEM_PROMPT,
+                    user_prompt=_milestone_prompt(self.milestone, workspace_has_prior=prev_cp is not None),
+                    max_steps=int(ctx.extra.get("max_steps", self.max_steps)),
+                    wall_timeout_s=float(ctx.extra.get("wall_timeout_s", self.wall_timeout_s)),
+                    temperature=ctx.temperature,
+                    seed=ctx.seed,
+                    extra_body=ctx.extra.get("extra_body"),
+                    transcript_path=t_abs,
+                    transcript_context={"case_id": self.case_id, "milestone": self.milestone},
+                )
+            finally:
+                sandbox.close()
 
             if loop_res.stop_reason == "infra_error":
                 return CaseResult(
@@ -383,21 +386,24 @@ class ResoContinuousCase:
                 if k == 6:
                     seed_workspace_samples(ws, include_v1=False, include_v2=True)
                 sandbox = CodingSandbox(ws, python_executable=sys.executable)
-                loop_res = run_code_loop(
-                    client=client,
-                    sandbox=sandbox,
-                    system_prompt=SYSTEM_PROMPT,
-                    user_prompt=_milestone_prompt(k, workspace_has_prior=(k > 1)),
-                    max_steps=int(ctx.extra.get("max_steps", self.max_steps_per_milestone)),
-                    wall_timeout_s=float(
-                        ctx.extra.get("wall_timeout_s", self.wall_timeout_per_milestone_s)
-                    ),
-                    temperature=ctx.temperature,
-                    seed=ctx.seed,
-                    extra_body=ctx.extra.get("extra_body"),
-                    transcript_path=t_abs,
-                    transcript_context={"case_id": self.case_id, "milestone": k},
-                )
+                try:
+                    loop_res = run_code_loop(
+                        client=client,
+                        sandbox=sandbox,
+                        system_prompt=SYSTEM_PROMPT,
+                        user_prompt=_milestone_prompt(k, workspace_has_prior=(k > 1)),
+                        max_steps=int(ctx.extra.get("max_steps", self.max_steps_per_milestone)),
+                        wall_timeout_s=float(
+                            ctx.extra.get("wall_timeout_s", self.wall_timeout_per_milestone_s)
+                        ),
+                        temperature=ctx.temperature,
+                        seed=ctx.seed,
+                        extra_body=ctx.extra.get("extra_body"),
+                        transcript_path=t_abs,
+                        transcript_context={"case_id": self.case_id, "milestone": k},
+                    )
+                finally:
+                    sandbox.close()
                 total_steps += loop_res.steps
                 total_edit_attempts += loop_res.edit_apply_attempts
                 total_edit_errors += loop_res.edit_apply_errors

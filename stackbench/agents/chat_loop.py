@@ -148,6 +148,11 @@ def run_chat_loop(
 
             if not resp.tool_calls or tool_executor is None:
                 turn_rec.assistant_text = resp.content
+                fr = (tel.finish_reason or "").strip().lower()
+                if fr == "length":
+                    transcript.stop_reason = "truncated_length"
+                elif not resp.content.strip():
+                    transcript.stop_reason = "empty_response_no_tools"
                 break
 
             for tc in resp.tool_calls:

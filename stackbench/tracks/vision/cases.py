@@ -38,8 +38,25 @@ def _extract_json(text: str) -> tuple[bool, Any]:
         return False, None
 
 
-def _point_in_box(x: float, y: float, box: list[int], pad: int = 2) -> bool:
-    return (box[0] - pad) <= x <= (box[2] + pad) and (box[1] - pad) <= y <= (box[3] + pad)
+def _pixel_box_to_norm1000(box: list[int], viewport: list[int]) -> tuple[float, float, float, float]:
+    w, h = float(viewport[0]), float(viewport[1])
+    return (
+        box[0] * 1000.0 / w,
+        box[1] * 1000.0 / h,
+        box[2] * 1000.0 / w,
+        box[3] * 1000.0 / h,
+    )
+
+
+def _point_in_norm_box(
+    x: float,
+    y: float,
+    box: list[int],
+    viewport: list[int],
+    pad_norm: float = 3.0,
+) -> bool:
+    nx1, ny1, nx2, ny2 = _pixel_box_to_norm1000(box, viewport)
+    return (nx1 - pad_norm) <= x <= (nx2 + pad_norm) and (ny1 - pad_norm) <= y <= (ny2 + pad_norm)
 
 
 def _extract_xy(text: str) -> tuple[bool, float, float]:
@@ -186,12 +203,15 @@ def grade_cua_modal_dismiss(text: str, meta: dict[str, Any]) -> tuple[bool, list
     ok, x, y = _extract_xy(text)
     if not ok:
         return False, ["missing_click_coordinates"], {}
+    viewport = list(meta.get("viewport") or [1440, 900])
+    if not (0.0 <= x <= 1000.0 and 0.0 <= y <= 1000.0):
+        return False, [f"coords_out_of_0_1000_range:({x},{y})"], {"x": x, "y": y}
     valid_boxes: dict[str, list[int]] = meta["valid_target_boxes"]
     for name, box in valid_boxes.items():
-        if _point_in_box(x, y, box):
+        if _point_in_norm_box(x, y, box, viewport):
             return True, [], {"x": x, "y": y, "hit": name}
     for trap_name, box in (meta.get("trap_boxes") or {}).items():
-        if _point_in_box(x, y, box):
+        if _point_in_norm_box(x, y, box, viewport):
             return False, [f"clicked_trap:{trap_name}"], {"x": x, "y": y, "hit": trap_name}
     return False, [f"click_missed_modal_dismiss:({x},{y})"], {"x": x, "y": y}
 
@@ -200,10 +220,13 @@ def grade_cua_dense_table_row_action(text: str, meta: dict[str, Any]) -> tuple[b
     ok, x, y = _extract_xy(text)
     if not ok:
         return False, ["missing_click_coordinates"], {}
-    if _point_in_box(x, y, meta["target_box"]):
+    viewport = list(meta.get("viewport") or [1440, 900])
+    if not (0.0 <= x <= 1000.0 and 0.0 <= y <= 1000.0):
+        return False, [f"coords_out_of_0_1000_range:({x},{y})"], {"x": x, "y": y}
+    if _point_in_norm_box(x, y, meta["target_box"], viewport):
         return True, [], {"x": x, "y": y, "hit": "row_14_history"}
     for nname, box in (meta.get("neighbor_boxes") or {}).items():
-        if _point_in_box(x, y, box):
+        if _point_in_norm_box(x, y, box, viewport):
             return False, [f"clicked_wrong_neighbor:{nname}"], {"x": x, "y": y, "hit": nname}
     return False, [f"click_missed_row14_history:({x},{y})"], {"x": x, "y": y}
 
@@ -574,9 +597,9 @@ class VisionCase:
             meta = json.loads(meta_p.read_text(encoding="utf-8"))
             png = (self.web_dir / meta["image"]).read_bytes()
             prompt = (
-                "This is a 1440x900 desktop browser screenshot (origin (0,0) top-left, (1440,900) bottom-right). "
                 "A blocking newsletter modal is preventing interaction with the filter bar underneath. "
-                'Return exact pixel coordinates to click to DISMISS the modal (do NOT subscribe and do NOT click behind the backdrop) as strict JSON: {"x": int, "y": int}.'
+                "Return normalized click coordinates on a 0 to 1000 scale where (0, 0) is the top-left corner and (1000, 1000) is the bottom-right corner "
+                'to DISMISS the modal (do NOT subscribe and do NOT click behind the backdrop), as strict JSON: {"x": int, "y": int}.'
             )
             try:
                 resp = client.chat([_vision_user_message(prompt, [png])], temperature=ctx.temperature, seed=ctx.seed, extra_body=extra_body)
@@ -606,9 +629,8 @@ class VisionCase:
             meta = json.loads(meta_p.read_text(encoding="utf-8"))
             png = (self.web_dir / meta["image"]).read_bytes()
             prompt = (
-                "This is a 1440x900 desktop browser screenshot (origin (0,0) top-left). "
-                'Return exact pixel coordinates to click the "History" button specifically for row #14 ("742 Oakridge Ct") '
-                'as strict JSON: {"x": int, "y": int}.'
+                'Return normalized click coordinates on a 0 to 1000 scale where (0, 0) is top-left and (1000, 1000) is bottom-right '
+                'to click the "History" button specifically for row #14 ("742 Oakridge Ct"), as strict JSON: {"x": int, "y": int}.'
             )
             try:
                 resp = client.chat([_vision_user_message(prompt, [png])], temperature=ctx.temperature, seed=ctx.seed, extra_body=extra_body)
@@ -636,6 +658,7 @@ class VisionCase:
             if not meta_p.is_file():
                 return self._skipped(ctx, "missing_web_fixtures")
             meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            viewport = list(meta.get("viewport") or [1440, 900])
             screens = [(self.web_dir / fname).read_bytes() for fname in meta["screens"]]
 
             checks_passed = 0
@@ -644,22 +667,23 @@ class VisionCase:
             last_tel: dict[str, Any] = {}
             steps_run = 0
 
+            coord_spec = "normalized 0 to 1000 coordinates where (0, 0) is top-left and (1000, 1000) is bottom-right"
             click_steps = [
                 (
                     screens[0],
-                    'Screen 1 of 4 (1440x900): Dismiss the blocking notice modal by returning exact click coordinates as JSON: {"x": int, "y": int}.',
+                    f'Screen 1 of 4: Dismiss the blocking notice modal by returning {coord_spec} as JSON: {{"x": int, "y": int}}.',
                     meta["screen1_valid_boxes"],
                     "screen1_dismiss",
                 ),
                 (
                     screens[1],
-                    'Screen 2 of 4 (1440x900): Navigate to Page 2 using the pagination bar by returning exact click coordinates as JSON: {"x": int, "y": int}.',
+                    f'Screen 2 of 4: Navigate to Page 2 using the pagination bar by returning {coord_spec} as JSON: {{"x": int, "y": int}}.',
                     [meta["screen2_target_box"]],
                     "screen2_page2",
                 ),
                 (
                     screens[2],
-                    'Screen 3 of 4 (1440x900): In the right-hand detail drawer for 814 Birchwood Ln, click the "Price History" tab by returning exact click coordinates as JSON: {"x": int, "y": int}.',
+                    f'Screen 3 of 4: In the right-hand detail drawer for 814 Birchwood Ln, click the "Price History" tab by returning {coord_spec} as JSON: {{"x": int, "y": int}}.',
                     [meta["screen3_target_box"]],
                     "screen3_price_history_tab",
                 ),
@@ -673,7 +697,12 @@ class VisionCase:
                     return self._infra_err(ctx, exc, steps=steps_run)
                 last_tel = resp.telemetry.to_dict()
                 ok_xy, x, y = _extract_xy(resp.content)
-                hit = ok_xy and any(_point_in_box(x, y, b) for b in valid_boxes)
+                hit = (
+                    ok_xy
+                    and 0.0 <= x <= 1000.0
+                    and 0.0 <= y <= 1000.0
+                    and any(_point_in_norm_box(x, y, b, viewport) for b in valid_boxes)
+                )
                 trajectory.append({"step": label, "x": x if ok_xy else None, "y": y if ok_xy else None, "hit": hit})
                 if not hit:
                     reasons.append(f"missed_{label}")

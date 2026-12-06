@@ -127,22 +127,31 @@ def test_vision_graders_all_10_good_and_bad() -> None:
     assert grade_pro_vs_phone_photo_quality(good_pp)[0] is True
     assert grade_pro_vs_phone_photo_quality(bad_pp)[0] is False
 
-    # 6. cua_modal_dismiss_and_filter
+    # 6. cua_modal_dismiss_and_filter (0-1000 normalized coordinates)
     modal_meta = json.loads((WEB_FIXTURES_DIR / "modal_dismiss.json").read_text(encoding="utf-8"))
+    vp = modal_meta["viewport"]
     bx = modal_meta["valid_target_boxes"]["modal_dismiss_btn"]
-    cx, cy = (bx[0] + bx[2]) // 2, (bx[1] + bx[3]) // 2
+    cx = round(((bx[0] + bx[2]) / 2.0) * 1000.0 / vp[0])
+    cy = round(((bx[1] + bx[3]) / 2.0) * 1000.0 / vp[1])
     trap = modal_meta["trap_boxes"]["obscured_apply_filters"]
-    tx, ty = (trap[0] + trap[2]) // 2, (trap[1] + trap[3]) // 2
+    tx = round(((trap[0] + trap[2]) / 2.0) * 1000.0 / vp[0])
+    ty = round(((trap[1] + trap[3]) / 2.0) * 1000.0 / vp[1])
     assert grade_cua_modal_dismiss(json.dumps({"x": cx, "y": cy}), modal_meta)[0] is True
     ok_trap, reasons_trap, _ = grade_cua_modal_dismiss(json.dumps({"x": tx, "y": ty}), modal_meta)
     assert ok_trap is False and any("clicked_trap" in r for r in reasons_trap)
+    assert grade_cua_modal_dismiss(json.dumps({"x": 1200, "y": 500}), modal_meta)[0] is False
 
-    # 7. cua_dense_table_row_action
+    # 7. cua_dense_table_row_action (0-1000 normalized coordinates)
     row14_meta = json.loads((WEB_FIXTURES_DIR / "dense_table_row_action.json").read_text(encoding="utf-8"))
+    rvp = row14_meta["viewport"]
     tb = row14_meta["target_box"]
     nb = row14_meta["neighbor_boxes"]["row_14_view"]
-    assert grade_cua_dense_table_row_action(json.dumps({"x": (tb[0] + tb[2]) // 2, "y": (tb[1] + tb[3]) // 2}), row14_meta)[0] is True
-    assert grade_cua_dense_table_row_action(json.dumps({"x": (nb[0] + nb[2]) // 2, "y": (nb[1] + nb[3]) // 2}), row14_meta)[0] is False
+    rx = round(((tb[0] + tb[2]) / 2.0) * 1000.0 / rvp[0])
+    ry = round(((tb[1] + tb[3]) / 2.0) * 1000.0 / rvp[1])
+    nx = round(((nb[0] + nb[2]) / 2.0) * 1000.0 / rvp[0])
+    ny = round(((nb[1] + nb[3]) / 2.0) * 1000.0 / rvp[1])
+    assert grade_cua_dense_table_row_action(json.dumps({"x": rx, "y": ry}), row14_meta)[0] is True
+    assert grade_cua_dense_table_row_action(json.dumps({"x": nx, "y": ny}), row14_meta)[0] is False
 
     # 8. cua_multistep_browser_flow final JSON
     flow_meta = json.loads((WEB_FIXTURES_DIR / "flow_boxes.json").read_text(encoding="utf-8"))
@@ -169,13 +178,21 @@ def test_vision_graders_all_10_good_and_bad() -> None:
 
 def test_cua_multistep_flow_mock_e2e_and_missing_manifest_skip(tmp_path: Path) -> None:
     flow_meta = json.loads((WEB_FIXTURES_DIR / "flow_boxes.json").read_text(encoding="utf-8"))
+    vp = flow_meta["viewport"]
+
+    def _norm_center(b: list[int]) -> dict[str, int]:
+        return {
+            "x": round(((b[0] + b[2]) / 2.0) * 1000.0 / vp[0]),
+            "y": round(((b[1] + b[3]) / 2.0) * 1000.0 / vp[1]),
+        }
+
     b1 = flow_meta["screen1_valid_boxes"][0]
     b2 = flow_meta["screen2_target_box"]
     b3 = flow_meta["screen3_target_box"]
     replies = [
-        json.dumps({"x": (b1[0] + b1[2]) // 2, "y": (b1[1] + b1[3]) // 2}),
-        json.dumps({"x": (b2[0] + b2[2]) // 2, "y": (b2[1] + b2[3]) // 2}),
-        json.dumps({"x": (b3[0] + b3[2]) // 2, "y": (b3[1] + b3[3]) // 2}),
+        json.dumps(_norm_center(b1)),
+        json.dumps(_norm_center(b2)),
+        json.dumps(_norm_center(b3)),
         json.dumps(flow_meta["expected_final_json"]),
     ]
     step = {"i": 0}

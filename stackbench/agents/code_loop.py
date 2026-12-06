@@ -3,8 +3,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
+import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,6 +15,8 @@ from typing import Any
 
 from stackbench.client import InfraError, OpenAICompatClient
 from stackbench.schema import sanitize_obj
+
+_STACKBENCH_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
 CODE_TOOLS: list[dict[str, Any]] = [
     {
@@ -80,7 +85,7 @@ CODE_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "run_command",
-            "description": "Run a shell command inside the workspace with offline proxy env.",
+            "description": "Run a shell command confined to the workspace with offline network isolation.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -98,15 +103,88 @@ class SandboxContainmentError(ValueError):
     pass
 
 
+def _ancestors(path: Path) -> set[Path]:
+    out: set[Path] = set()
+    cur = path
+    while cur != cur.parent:
+        out.add(cur)
+        cur = cur.parent
+    return out
+
+
+def _sb_escape(path: Path) -> str:
+    return str(path).replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _build_macos_seatbelt_profile(
+    *,
+    workspace_root: Path,
+    sandbox_tmp: Path,
+    python_executable: str | None,
+) -> str:
+    home_dir = Path.home().resolve()
+    repo_root = _STACKBENCH_REPO_ROOT.resolve()
+    py_path = Path(python_executable or sys.executable)
+    venv_root = py_path.parent.parent.resolve()
+    py_real = Path(os.path.realpath(py_path))
+    py_runtime_root = py_real.parent.parent.parent.resolve()
+
+    allow_read_roots: list[Path] = [venv_root, py_runtime_root]
+    meta_dirs: set[Path] = _ancestors(workspace_root) | _ancestors(sandbox_tmp)
+    for root in allow_read_roots:
+        meta_dirs |= _ancestors(root)
+
+    lines: list[str] = [
+        "(version 1)",
+        "(allow default)",
+        "(deny network-outbound (remote ip))",
+        '(allow network-outbound (remote ip "localhost:*"))',
+        f'(deny file-read* file-write* (subpath "{_sb_escape(home_dir)}"))',
+        '(deny file-read* file-write* (subpath "/private/tmp"))',
+        '(deny file-read* file-write* (subpath "/private/var/folders"))',
+    ]
+    for d in sorted(meta_dirs):
+        lines.append(f'(allow file-read-metadata (literal "{_sb_escape(d)}"))')
+    for root in allow_read_roots:
+        lines.append(f'(allow file-read* (subpath "{_sb_escape(root)}"))')
+    for blocked_sub in ("stackbench", "tests", "results", "fixtures"):
+        sub = repo_root / blocked_sub
+        if sub.exists():
+            lines.append(f'(deny file-read* file-write* (subpath "{_sb_escape(sub)}"))')
+    lines.append(f'(allow file-read* file-write* (subpath "{_sb_escape(workspace_root)}"))')
+    lines.append(f'(allow file-read* file-write* (subpath "{_sb_escape(sandbox_tmp)}"))')
+    return "\n".join(lines) + "\n"
+
+
 class CodingSandbox:
-    """Workspace-confined tool executor for coding benchmarks."""
+    """Workspace-confined tool executor with OS-level shell isolation."""
 
     def __init__(self, workspace_root: Path, python_executable: str | None = None) -> None:
         self.workspace_root = workspace_root.resolve()
-        self.python_executable = python_executable
+        self.python_executable = python_executable or sys.executable
         self.edit_apply_attempts = 0
         self.edit_apply_errors = 0
         self.edit_error_log: list[dict[str, str]] = []
+        self._sandbox_tmp = Path(tempfile.mkdtemp(prefix="sb_tmp_")).resolve()
+        self._seatbelt_path: Path | None = None
+        if sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file():
+            sb_profile = _build_macos_seatbelt_profile(
+                workspace_root=self.workspace_root,
+                sandbox_tmp=self._sandbox_tmp,
+                python_executable=self.python_executable,
+            )
+            sb_file = self._sandbox_tmp / ".sandbox.sb"
+            sb_file.write_text(sb_profile, encoding="utf-8")
+            self._seatbelt_path = sb_file
+
+    def close(self) -> None:
+        shutil.rmtree(self._sandbox_tmp, ignore_errors=True)
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def resolve_path(self, rel_path: str) -> Path:
         raw = Path(rel_path)
@@ -201,20 +279,58 @@ class CodingSandbox:
         file_path.write_text(content, encoding="utf-8")
         return {"ok": True, "path": str(file_path.relative_to(self.workspace_root)), "bytes": len(content.encode("utf-8"))}
 
-    def run_command(self, cmd: str, timeout_s: int = 60) -> dict[str, Any]:
+    def _build_command_env(self) -> dict[str, str]:
         env = dict(os.environ)
         env["HTTP_PROXY"] = "http://127.0.0.1:0"
         env["HTTPS_PROXY"] = "http://127.0.0.1:0"
         env["ALL_PROXY"] = "http://127.0.0.1:0"
         env["NO_PROXY"] = "127.0.0.1,localhost"
         env["PYTHONPATH"] = str(self.workspace_root)
+        env["HOME"] = str(self._sandbox_tmp)
+        env["TMPDIR"] = str(self._sandbox_tmp)
+        env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+
+        path_parts: list[str] = []
         if self.python_executable:
-            py_bin = str(Path(self.python_executable).parent)
-            env["PATH"] = f"{py_bin}{os.pathsep}{env.get('PATH', '')}"
+            path_parts.append(str(Path(self.python_executable).parent))
+        # Prefer direct CommandLineTools/Homebrew git over Apple's xcrun shim to avoid xcrun_db writes.
+        for bin_dir in ("/Library/Developer/CommandLineTools/usr/bin", "/opt/homebrew/bin"):
+            if Path(bin_dir).is_dir():
+                path_parts.append(bin_dir)
+        path_parts.append(env.get("PATH", "/usr/bin:/bin"))
+        env["PATH"] = os.pathsep.join(path_parts)
+        return env
+
+    def run_command(self, cmd: str, timeout_s: int = 60) -> dict[str, Any]:
+        env = self._build_command_env()
+        if self._seatbelt_path is not None and self._seatbelt_path.is_file():
+            argv: list[str] | str = ["/usr/bin/sandbox-exec", "-f", str(self._seatbelt_path), "/bin/sh", "-c", cmd]
+            use_shell = False
+        elif sys.platform.startswith("linux") and shutil.which("bwrap"):
+            home_dir = str(Path.home().resolve())
+            repo_root = str(_STACKBENCH_REPO_ROOT.resolve())
+            argv = [
+                "bwrap",
+                "--ro-bind", "/", "/",
+                "--dev", "/dev",
+                "--proc", "/proc",
+                "--tmpfs", "/tmp",
+                "--tmpfs", home_dir,
+                "--tmpfs", repo_root,
+                "--bind", str(self.workspace_root), str(self.workspace_root),
+                "--bind", str(self._sandbox_tmp), str(self._sandbox_tmp),
+                "--chdir", str(self.workspace_root),
+                "/bin/sh", "-c", cmd,
+            ]
+            use_shell = False
+        else:
+            argv = cmd
+            use_shell = True
 
         proc = subprocess.Popen(
-            cmd,
-            shell=True,
+            argv,
+            shell=use_shell,
             cwd=str(self.workspace_root),
             env=env,
             stdout=subprocess.PIPE,
@@ -301,6 +417,17 @@ def _append_transcript_step(transcript_path: Path | None, record: dict[str, Any]
     with transcript_path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(sanitize_obj(record), sort_keys=True) + "\n")
         fh.flush()
+
+
+def _classify_no_tool_stop(finish_reason: str | None, content: str) -> str:
+    fr = (finish_reason or "").strip().lower()
+    if fr == "length":
+        return "truncated_length"
+    if fr and fr not in {"stop", "end_turn"}:
+        return f"abnormal_finish:{fr}"
+    if not content.strip():
+        return "empty_response_no_tools"
+    return "completed"
 
 
 def run_code_loop(
@@ -430,7 +557,7 @@ def run_code_loop(
 
         if not resp.tool_calls:
             final_message = resp.content
-            stop_reason = "completed"
+            stop_reason = _classify_no_tool_stop(tel.finish_reason, resp.content)
             _append_transcript_step(
                 transcript_path,
                 {
@@ -445,6 +572,7 @@ def run_code_loop(
                     "reasoning_tokens": tel.reasoning_tokens,
                     "reasoning_chars": len(resp.reasoning),
                     "visible_tokens": tel.visible_tokens,
+                    "finish_reason": tel.finish_reason,
                     "assistant_text": resp.content,
                     "tool_calls": [],
                     "stop_reason": stop_reason,
@@ -504,6 +632,7 @@ def run_code_loop(
                 "reasoning_tokens": tel.reasoning_tokens,
                 "reasoning_chars": len(resp.reasoning),
                 "visible_tokens": tel.visible_tokens,
+                "finish_reason": tel.finish_reason,
                 "assistant_text": resp.content,
                 "tool_calls": step_tool_records,
                 "stop_reason": step_stop,

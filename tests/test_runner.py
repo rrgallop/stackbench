@@ -102,5 +102,6 @@ def test_runner_resume_skips_completed_and_retries_infra(tmp_path: Path) -> None
 
     meta, records = load_run_dir(out_dir)
     assert meta["endpoint_kind"] == "localhost"
-    assert len(records) == 5
+    assert len(records) == 4
+    assert all(r["status"] == "pass" for r in records)
     assert json.loads((out_dir / "meta.json").read_text(encoding="utf-8"))["run_id"] == "run_resume"

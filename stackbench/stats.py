@@ -60,13 +60,16 @@ def load_run_dir(run_dir: Path | str) -> tuple[dict[str, Any], list[dict[str, An
     meta_path = root / "meta.json"
     results_path = root / "results.jsonl"
     meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
-    records: list[dict[str, Any]] = []
+    latest_by_key: dict[tuple[str, str, int], dict[str, Any]] = {}
     if results_path.is_file():
         for line in results_path.read_text(encoding="utf-8").splitlines():
             line = line.strip()
-            if line:
-                records.append(json.loads(line))
-    return meta, records
+            if not line:
+                continue
+            rec = json.loads(line)
+            key = (str(rec.get("track", "")), str(rec.get("case_id", "")), int(rec.get("repeat", 0)))
+            latest_by_key[key] = rec
+    return meta, list(latest_by_key.values())
 
 
 def _median_or_none(values: list[float]) -> float | None:
@@ -186,6 +189,10 @@ def compare_runs(
     ver_b = meta_b.get("suite_version")
     if ver_a != ver_b:
         warnings.append(f"suite_version mismatch: run A={ver_a!r} vs run B={ver_b!r}")
+    prof_a = meta_a.get("profile")
+    prof_b = meta_b.get("profile")
+    if prof_a and prof_b and prof_a != prof_b:
+        warnings.append(f"profile mismatch: run A={prof_a!r} vs run B={prof_b!r}")
 
     tv_a = meta_a.get("track_versions") or {}
     tv_b = meta_b.get("track_versions") or {}

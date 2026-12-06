@@ -143,19 +143,22 @@ class ForkMergeConflictCase:
                 t_rel = f"transcripts/{fname}"
 
             sandbox = CodingSandbox(ws, python_executable=sys.executable)
-            loop_res = run_code_loop(
-                client=client,
-                sandbox=sandbox,
-                system_prompt=FORK_MERGE_SYSTEM_PROMPT,
-                user_prompt=FORK_MERGE_USER_PROMPT,
-                max_steps=int(ctx.extra.get("max_steps", self.max_steps)),
-                wall_timeout_s=float(ctx.extra.get("wall_timeout_s", self.wall_timeout_s)),
-                temperature=ctx.temperature,
-                seed=ctx.seed,
-                extra_body=ctx.extra.get("extra_body"),
-                transcript_path=t_abs,
-                transcript_context={"case_id": self.case_id},
-            )
+            try:
+                loop_res = run_code_loop(
+                    client=client,
+                    sandbox=sandbox,
+                    system_prompt=FORK_MERGE_SYSTEM_PROMPT,
+                    user_prompt=FORK_MERGE_USER_PROMPT,
+                    max_steps=int(ctx.extra.get("max_steps", self.max_steps)),
+                    wall_timeout_s=float(ctx.extra.get("wall_timeout_s", self.wall_timeout_s)),
+                    temperature=ctx.temperature,
+                    seed=ctx.seed,
+                    extra_body=ctx.extra.get("extra_body"),
+                    transcript_path=t_abs,
+                    transcript_context={"case_id": self.case_id},
+                )
+            finally:
+                sandbox.close()
 
             if loop_res.stop_reason == "infra_error":
                 return CaseResult(
