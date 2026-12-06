@@ -14,7 +14,7 @@ from stackbench.runner import default_run_id, run_benchmark
 from stackbench.schema import RunMetadata
 from stackbench.stats import compare_runs, format_comparison_markdown, load_run_dir
 from stackbench.tracks import build_registry
-from stackbench.tracks.anchor import check_anchor_environment
+from stackbench.tracks.anchor import check_anchor_environment, setup_polyglot_repo
 
 
 def _parse_int_csv(raw: str | None) -> list[int] | None:
@@ -23,14 +23,22 @@ def _parse_int_csv(raw: str | None) -> list[int] | None:
     return [int(part.strip()) for part in raw.split(",") if part.strip()]
 
 
+def _parse_str_csv(raw: str | None) -> list[str] | None:
+    if not raw:
+        return None
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
 def _cmd_list(args: argparse.Namespace) -> int:
     reg = build_registry(
         profile=args.profile,
         pack_dirs=args.pack_dir,
+        include_long=args.include_long,
         reso_mode=args.mode,
         include_vision=not args.no_vision,
         with_anchor=args.with_anchor,
         include_swebench=args.include_swebench,
+        anchor_languages=_parse_str_csv(args.languages),
     )
     cases = reg.cases_for(tracks=args.track)
     if args.json:
@@ -56,16 +64,19 @@ def _cmd_list(args: argparse.Namespace) -> int:
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
+    anchor_langs = _parse_str_csv(args.languages)
     reg = build_registry(
         profile=args.profile,
         pack_dirs=args.pack_dir,
         perf_contexts=_parse_int_csv(args.perf_contexts),
         perf_concurrencies=_parse_int_csv(args.perf_concurrencies),
         longctx_depths=_parse_int_csv(args.longctx_depths),
+        include_long=args.include_long,
         reso_mode=args.mode,
         include_vision=not args.no_vision,
         with_anchor=args.with_anchor,
         include_swebench=args.include_swebench,
+        anchor_languages=anchor_langs,
     )
 
     client = OpenAICompatClient(
@@ -105,6 +116,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         extra["max_steps"] = args.max_steps
     if args.reasoning_effort and args.reasoning_effort != "default":
         extra["extra_body"] = {"reasoning_effort": args.reasoning_effort}
+    if anchor_langs:
+        extra["languages"] = anchor_langs
 
     report = run_benchmark(
         client=client,
@@ -180,6 +193,13 @@ def _cmd_anchor_check(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_anchor_setup_polyglot(args: argparse.Namespace) -> int:
+    dest = Path(args.dir) if args.dir else None
+    res = setup_polyglot_repo(dest=dest, ref=args.ref)
+    print(json.dumps(res, indent=2))
+    return 0 if res.get("ok") else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="stackbench", description="StackBench evaluation harness")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -189,9 +209,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("--mode", choices=["isolated", "continuous", "both"], default=None)
     p_list.add_argument("--track", action="append", help="Filter by track name")
     p_list.add_argument("--pack-dir", action="append", help="Load external task pack directory")
+    p_list.add_argument("--include-long", action="store_true", help="Include 256k/512k longctx depths in fast profile")
     p_list.add_argument("--no-vision", action="store_true", help="Exclude vision track")
     p_list.add_argument("--with-anchor", action="store_true", help="Include Aider Polyglot anchor")
     p_list.add_argument("--include-swebench", action="store_true", help="Include SWE-bench Verified anchor")
+    p_list.add_argument("--languages", default=None, help="Comma-separated language subset for Aider Polyglot")
     p_list.add_argument("--json", action="store_true", help="Output JSON")
     p_list.set_defaults(func=_cmd_list)
 
@@ -217,9 +239,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--perf-contexts", default=None, help="Comma-separated prefill context lengths")
     p_run.add_argument("--perf-concurrencies", default=None, help="Comma-separated decode concurrency levels")
     p_run.add_argument("--longctx-depths", default=None, help="Comma-separated longctx token depths")
+    p_run.add_argument("--include-long", action="store_true", help="Include 256k/512k longctx depths in fast profile")
     p_run.add_argument("--no-vision", action="store_true", help="Skip vision track")
     p_run.add_argument("--with-anchor", action="store_true", help="Include Aider Polyglot anchor")
     p_run.add_argument("--include-swebench", action="store_true", help="Include SWE-bench Verified anchor")
+    p_run.add_argument("--languages", default=None, help="Comma-separated language subset for Aider Polyglot")
     p_run.add_argument("--hardware-profile", default="unspecified")
     p_run.add_argument("--engine", default="unspecified")
     p_run.add_argument("--engine-version", default="unspecified")
@@ -249,8 +273,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_anc = sub.add_parser("anchor", help="Optional public coding anchor utilities")
     anc_sub = p_anc.add_subparsers(dest="anchor_cmd", required=True)
-    p_anc_chk = anc_sub.add_parser("check", help="Check local toolchains for anchor benchmarks")
+    p_anc_chk = anc_sub.add_parser("check", help="Check local toolchains, Docker daemon, swebench, and disk headroom")
     p_anc_chk.set_defaults(func=_cmd_anchor_check)
+
+    p_anc_setup = anc_sub.add_parser("setup-polyglot", help="Clone or update local Aider Polyglot benchmark exercises")
+    p_anc_setup.add_argument("--dir", default=None, help="Target checkout directory (default ~/.cache/stackbench/polyglot-benchmark)")
+    p_anc_setup.add_argument("--ref", default=None, help="Optional git commit/tag to pin")
+    p_anc_setup.set_defaults(func=_cmd_anchor_setup_polyglot)
 
     return parser
 

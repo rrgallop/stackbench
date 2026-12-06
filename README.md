@@ -1,15 +1,31 @@
 # stackbench
 
-Reproducible evaluation and throughput benchmarking suite for comparing local inference stacks (weights, quantizations, KV-cache formats, serving engines, speculative decoding, reasoning effort, and hardware topologies) alongside cloud reference models.
+Reproducible evaluation and throughput benchmarking suite (`v0.3.0`) for comparing local inference stacks (weights, quantizations, KV-cache formats, serving engines, speculative decoding, reasoning effort, and hardware topologies) alongside cloud reference models.
 
-All quality graders are deterministic code or hidden `pytest` acceptance suites without LLM-as-judge scoring. Every run records accuracy alongside streaming TTFT, decode throughput, token efficiency, and sanitized stack metadata.
+All quality graders are deterministic code or hidden `pytest` acceptance suites without LLM-as-judge scoring. Every run records accuracy alongside streaming TTFT, decode throughput, token efficiency, clean-completion rate, and sanitized stack metadata.
+
+## Tracks
+
+- `perf`: Cold and warm-prefix prefill curves (8k to 256k) plus concurrent prose/code decode sweeps (concurrency 1 to 8).
+- `reso_pipeline`: Multi-milestone synthetic RESO Data Dictionary 2.0 ingestion, ledger, API, analytics, report, and auth engineering suite (60 hidden `pytest` checks).
+- `git_workflow`: `fork_merge_conflict` real 3-way git merge conflict resolution preserving downstream fork features and `FORK.md` invariants while integrating upstream fixes (10 hidden `pytest` checks).
+- `agent`: 16 multi-turn tool-use, discovery, authority-boundary, approval-gate, and indirect prompt-injection cases.
+- `longctx`: 7 non-neon procedural probes scaled across context depths up to 900k tokens with automatic `> 0.92 * context_window` skipping.
+- `structured`: 14 dense synthetic JSON extraction, audit, scheduling, contract-precedence, RFC 6902 diff-patch, and citation verification cases.
+- `vision`: 10 multimodal cases combining 5 blinded property contact-sheet evaluations (`fixtures/vision/properties/MANIFEST.json`) and 5 static 1440x900 Playwright-rendered web CUA and OCR/diff tasks (`fixtures/vision/web/`).
+- `anchor`: Real execution adapters for Aider Polyglot (`polyglot_hard60` and `polyglot_full225`, native 2-turn search/replace edit loop with `--languages` filtering) and SWE-bench Verified (`swebench_verified_slice50`, Docker `--network=none` + official `swebench` grader).
+
+## Profiles
+
+- `--profile fast`: Condensed `perf` (8k/32k/64k, concurrency 1/4), lean coding slice (`reso_pipeline` `isolated_m2` + `isolated_m6` plus `git_workflow/fork_merge_conflict`), `agent` (16), `longctx` (32k/128k, plus 256k/512k with `--include-long`), `structured` (14), and `vision` (10, skip with `--no-vision`).
+- `--profile full`: Full `perf` (8k to 256k, concurrency 1/2/4/8), full `reso_pipeline` (`continuous_m1_to_m6` + `isolated_m1..m6`), `fork_merge_conflict`, `agent` (16 x 10), `longctx` (32k to 900k x 3), `structured` (14 x 5), `vision` (10 x 3), and `anchor` (`polyglot_full225`, plus `--include-swebench`).
 
 ## Installation
 
 ```bash
 uv venv --python 3.12
 source .venv/bin/activate
-uv pip install -e ".[dev]"
+uv pip install -e ".[all,dev]"
 ```
 
 ## Quick Start
@@ -17,7 +33,8 @@ uv pip install -e ".[dev]"
 List available tracks and cases:
 
 ```bash
-stackbench list
+stackbench list --profile fast
+stackbench list --profile full
 ```
 
 Validate harness integrity without making any LLM calls:
@@ -26,35 +43,31 @@ Validate harness integrity without making any LLM calls:
 stackbench validate
 ```
 
-Run a throughput sweep against an OpenAI-compatible server (`http://localhost:8000/v1` by default, or `BENCH_BASE_URL`):
+Run against an OpenAI-compatible server (`http://localhost:8000/v1` by default, or `BENCH_BASE_URL`):
 
 ```bash
-stackbench run --track perf --model local-model \
+stackbench run --profile fast --model local-model \
   --hardware-profile "4x GB10 TP=4 (480 GB)" \
   --engine vllm --quant fp8
 ```
 
-Resume an interrupted run:
+Check and set up optional anchor benchmarks:
+
+```bash
+stackbench anchor check
+stackbench anchor setup-polyglot
+stackbench run --track anchor --with-anchor --languages python,javascript,go,cpp --model local-model
+```
+
+Resume an interrupted run, compare two runs, or export sanitized summaries:
 
 ```bash
 stackbench run --resume results/<run_id>
-```
-
-Compare two runs with Wilson 95% confidence intervals and two-sided Fisher exact p-values:
-
-```bash
 stackbench compare results/<run_a> results/<run_b>
-```
-
-Export sanitized Markdown, CSV, and chart JSON summaries:
-
-```bash
 stackbench publish results/<run_a> results/<run_b> --out-dir published/
 ```
 
 ## External Task Packs
-
-Load optional local task packs without modifying the repository:
 
 ```bash
 stackbench list --pack-dir /path/to/my-pack

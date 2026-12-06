@@ -1,4 +1,4 @@
-SUITE_VERSION = "0.2.0-dev"
+SUITE_VERSION = "0.3.0"
 
 TRACK_VERSIONS: dict[str, str] = {
     "perf": "1.0.0",

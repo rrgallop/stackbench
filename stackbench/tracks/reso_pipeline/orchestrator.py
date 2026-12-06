@@ -504,6 +504,9 @@ class ResoContinuousCase:
 def build_reso_cases(
     *, profile: str = "fast", mode: str | None = None
 ) -> list[ResoIsolatedMilestoneCase | ResoContinuousCase]:
+    if mode is None and profile == "fast":
+        return [ResoIsolatedMilestoneCase(milestone=2), ResoIsolatedMilestoneCase(milestone=6)]
+
     effective_mode = mode or ("both" if profile == "full" else "isolated")
     cases: list[ResoIsolatedMilestoneCase | ResoContinuousCase] = []
     if effective_mode in {"isolated", "both"}:

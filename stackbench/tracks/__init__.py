@@ -55,6 +55,7 @@ def build_registry(
     include_vision: bool = True,
     with_anchor: bool = False,
     include_swebench: bool = False,
+    anchor_languages: list[str] | None = None,
 ) -> Registry:
     reg = Registry()
     reg.cases.extend(
@@ -76,6 +77,7 @@ def build_registry(
             profile=profile,
             include_polyglot=with_anchor,
             include_swebench=include_swebench,
+            languages=anchor_languages,
         )
     )
 

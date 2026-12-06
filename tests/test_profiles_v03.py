@@ -1,0 +1,66 @@
+from __future__ import annotations
+
+import json
+
+from stackbench import SUITE_VERSION, TRACK_VERSIONS
+from stackbench.cli import main as cli_main
+from stackbench.tracks import build_registry
+
+
+def test_v03_version_and_profile_composition(capsys) -> None:
+    assert SUITE_VERSION == "0.3.0"
+    assert set(TRACK_VERSIONS) >= {
+        "perf",
+        "reso_pipeline",
+        "git_workflow",
+        "agent",
+        "longctx",
+        "structured",
+        "vision",
+        "anchor",
+    }
+
+    fast_reg = build_registry(profile="fast")
+    fast_by_track: dict[str, list[str]] = {}
+    for c in fast_reg.cases:
+        fast_by_track.setdefault(c.track, []).append(c.case_id)
+
+    assert fast_by_track["reso_pipeline"] == ["isolated_m2", "isolated_m6"]
+    assert fast_by_track["git_workflow"] == ["fork_merge_conflict"]
+    assert len(fast_by_track["agent"]) == 16
+    assert len(fast_by_track["longctx"]) == 14
+    assert len(fast_by_track["structured"]) == 14
+    assert len(fast_by_track["vision"]) == 10
+    assert "anchor" not in fast_by_track
+
+    fast_long = build_registry(profile="fast", include_long=True)
+    assert sum(1 for c in fast_long.cases if c.track == "longctx") == 28
+
+    full_reg = build_registry(profile="full", include_swebench=True)
+    full_by_track: dict[str, list[str]] = {}
+    for c in full_reg.cases:
+        full_by_track.setdefault(c.track, []).append(c.case_id)
+
+    assert full_by_track["reso_pipeline"] == [
+        "isolated_m1",
+        "isolated_m2",
+        "isolated_m3",
+        "isolated_m4",
+        "isolated_m5",
+        "isolated_m6",
+        "continuous_m1_to_m6",
+    ]
+    assert full_by_track["git_workflow"] == ["fork_merge_conflict"]
+    assert len(full_by_track["agent"]) == 16
+    assert len(full_by_track["longctx"]) == 42
+    assert len(full_by_track["structured"]) == 14
+    assert len(full_by_track["vision"]) == 10
+    assert full_by_track["anchor"] == ["aider_polyglot_full225", "swebench_verified_slice50"]
+
+    assert cli_main(["list", "--profile", "fast", "--json"]) == 0
+    fast_cli = json.loads(capsys.readouterr().out)
+    assert fast_cli["suite_version"] == "0.3.0"
+
+    assert cli_main(["list", "--profile", "full", "--json"]) == 0
+    full_cli = json.loads(capsys.readouterr().out)
+    assert full_cli["suite_version"] == "0.3.0"
