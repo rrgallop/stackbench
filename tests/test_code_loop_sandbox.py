@@ -97,10 +97,13 @@ def test_docker_sandbox_isolates_workspace_blocks_host_and_cleans_up(tmp_path: P
     cid: str | None = None
     try:
         ok_res = sb.run_command(
-            "python -m pytest -q && git init -q && git status -s && "
+            "python -m pytest -q && git init -q && echo '*.pyc' > .gitignore && git status -s && "
             "python -c \"import fastapi, httpx; from zoneinfo import ZoneInfo; assert ZoneInfo('America/Los_Angeles')\""
         )
         assert ok_res["exit_code"] == 0, ok_res
+        assert (ws / ".git").is_dir()
+        assert (ws / ".gitignore").is_file()
+        assert not (ws / "git").exists()
         cid = sb._container_id
         assert cid is not None
 

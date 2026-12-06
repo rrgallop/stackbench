@@ -246,10 +246,13 @@ def docker_sync_container_dir_to_host(container_id: str, container_dir: str, hos
 
     with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:*") as tf:
         for member in tf.getmembers():
-            rel = member.name.lstrip("./")
+            rel = member.name
+            while rel.startswith("./"):
+                rel = rel[2:]
+            rel = rel.lstrip("/")
             if not rel or rel == ".":
                 continue
-            if rel.startswith("/") or ".." in Path(rel).parts:
+            if ".." in Path(rel).parts:
                 continue
             target = (root / rel).resolve()
             if not target.is_relative_to(root):
