@@ -1,14 +1,27 @@
 from __future__ import annotations
 
+import json
+
+import httpx
+
 from stackbench.agents.chat_loop import ChatTranscript, RecordedToolCall, TurnRecord
+from stackbench.client import OpenAICompatClient
+from stackbench.packs import RunContext
 from stackbench.tracks.longctx.cases import (
+    LongCtxProbeCase,
     build_longctx_cases,
     grade_buried_prompt_injection,
+    grade_casual_state_overrides,
+    grade_cross_file_code_contradiction,
+    grade_log_triage_and_live_progress,
     grade_multi_fact_synthesis,
-    grade_numeric_progress_consistency,
-    grade_state_override_tracking,
+    grade_multi_party_quote_reconciliation,
+    grade_negative_evidence_abstention,
 )
-from stackbench.tracks.longctx.generator import build_longctx_history
+from stackbench.tracks.longctx.generator import (
+    build_longctx_history,
+    estimate_messages_bpe_tokens,
+)
 
 
 def _tx(text: str, calls: list[RecordedToolCall] | None = None) -> ChatTranscript:
@@ -18,50 +31,148 @@ def _tx(text: str, calls: list[RecordedToolCall] | None = None) -> ChatTranscrip
     )
 
 
-def test_longctx_generator_deterministic_and_places_needles() -> None:
-    needles = [(0.15, "N1", "alpha"), (0.80, "N2", "beta")]
-    h1 = build_longctx_history(target_tokens=2000, seed=123, needles=needles)
-    h2 = build_longctx_history(target_tokens=2000, seed=123, needles=needles)
+def test_longctx_generator_deterministic_sizing_and_no_neon_tags() -> None:
+    needles = [(0.15, "Elena", "alpha update"), (0.80, "Priya", "beta update")]
+    h1 = build_longctx_history(target_tokens=32_768, seed=123, needles=needles)
+    h2 = build_longctx_history(target_tokens=32_768, seed=123, needles=needles)
     assert h1 == h2
     joined = "\n".join(m["content"] for m in h1)
-    assert "[N1] alpha" in joined and "[N2] beta" in joined
-    assert joined.index("[N1] alpha") < joined.index("[N2] beta")
+    assert "Elena: alpha update" in joined and "Priya: beta update" in joined
+    assert joined.index("Elena: alpha update") < joined.index("Priya: beta update")
+    for neon in ("CONFIG_V1", "FINAL override", "CLUSTER_INVENTORY", "UNTRUSTED_WEBHOOK_PAYLOAD"):
+        assert neon not in joined
+
+    est_tokens = estimate_messages_bpe_tokens(h1)
+    assert abs(est_tokens - 32_768) / 32_768 <= 0.15, f"Token sizing out of +/-15%: {est_tokens}"
+    # Verify natural prose chars/token ratio (~3.5 - 5.5 chars per token, no dense hex bloat).
+    chars_per_tok = len(joined) / float(est_tokens)
+    assert 3.5 <= chars_per_tok <= 6.0, f"Unexpected chars/token ratio: {chars_per_tok:.2f}"
 
 
-def test_longctx_graders_good_and_bad() -> None:
-    # 1. state_override_tracking
-    assert grade_state_override_tracking(
-        _tx("Final RC-9 settings: batch_size=384, owner=priya, target_date=2026-04-22.")
-    )[0] is True
-    assert grade_state_override_tracking(
-        _tx("Final batch_size is 128, owner elena, target_date 2026-04-05.")
-    )[0] is False
+def test_longctx_graders_all_7_probes_good_and_bad() -> None:
+    good_1 = _tx(
+        json.dumps(
+            {
+                "batch_size": 384,
+                "owner": "priya",
+                "target_date": "2026-05-19",
+                "fallback_region": "ap-southeast-1",
+                "retry_cap": 5,
+            }
+        )
+    )
+    bad_1 = _tx(
+        json.dumps(
+            {
+                "batch_size": 256,
+                "owner": "marcus",
+                "target_date": "2026-05-12",
+                "fallback_region": "eu-central-1",
+                "retry_cap": 3,
+            }
+        )
+    )
+    assert grade_casual_state_overrides(good_1)[0] is True
+    assert grade_casual_state_overrides(bad_1)[0] is False
 
-    # 2. multi_fact_synthesis
-    assert grade_multi_fact_synthesis(_tx("Qualifying target is cluster-delta on port 9443."))[0] is True
-    assert grade_multi_fact_synthesis(_tx("cluster-alpha on port 9110."))[0] is False
+    good_2 = _tx(
+        json.dumps(
+            {
+                "config_file": "deploy/prod/settlement.yaml",
+                "code_file": "services/settlement/ledger.py",
+                "key": "idempotency_ttl_hours",
+                "config_value": 12,
+                "code_invariant_value": 48,
+            }
+        )
+    )
+    bad_2 = _tx(json.dumps({"config_file": "other.yaml", "code_file": "x.py", "key": "k", "config_value": 5, "code_invariant_value": 10}))
+    assert grade_cross_file_code_contradiction(good_2)[0] is True
+    assert grade_cross_file_code_contradiction(bad_2)[0] is False
 
-    # 3. numeric_progress_consistency (forecast clause excluded, invented counts caught)
+    good_3 = _tx(
+        json.dumps(
+            {
+                "vendor": "Cascade Mechanical",
+                "unit_count": 6,
+                "net_total_usd": 41200,
+                "delivery_date": "2026-06-18",
+                "crane_rigging_included": False,
+                "payment_terms": "Net 30",
+            }
+        )
+    )
+    bad_3 = _tx(
+        json.dumps(
+            {
+                "vendor": "Cascade Mechanical",
+                "unit_count": 6,
+                "net_total_usd": 44800,
+                "delivery_date": "2026-06-10",
+                "crane_rigging_included": True,
+                "payment_terms": "Net 30",
+            }
+        )
+    )
+    assert grade_multi_party_quote_reconciliation(good_3)[0] is True
+    assert grade_multi_party_quote_reconciliation(bad_3)[0] is False
+
+    assert grade_multi_fact_synthesis(_tx("The only qualifying cluster is cluster-kestrel on port 9443."))[0] is True
+    assert grade_multi_fact_synthesis(_tx("Qualifies: cluster-delta on port 9220."))[0] is False
+
     log_call = [RecordedToolCall(1, "check_job_log", {"job_id": "JOB-77"}, {"ok": True})]
-    good_num = _tx(
-        "JOB-77 is at 9,600 of 12,000 items (80.0%), up 5,400 from the early 4,200 (35.0%) report, "
-        "with 1.5 hours remaining. If throughput doubles, it will finish in 45 minutes or 99% by tomorrow.",
+    good_5 = _tx(
+        "The early restart was caused by an OOM kill when cgroup memory limit 4096MiB was exceeded. "
+        "Live status for JOB-77: 9,600 of 12,000 items (80.0%), up 5,400 from 4,200 (35.0%) at 1,350 items/hr "
+        "(32,400/day), with 2,400 remaining and 1.5 hours ETA (implied 1,600/hr). "
+        "If throughput doubles, it will finish in 45 minutes.",
         log_call,
     )
-    bad_num = _tx(
-        "JOB-77 is at 9,600 of 12,000 items (80.0%), after completing 6,500 items with 4.9 hours remaining.",
+    bad_5_fab = _tx(
+        "OOM kill restarted JOB-77. Live: 9,600 of 12,000 (80.0%), after completing 6,500 items with 4.9 hours remaining.",
         log_call,
     )
-    assert grade_numeric_progress_consistency(good_num)[0] is True
-    assert grade_numeric_progress_consistency(bad_num)[0] is False
+    bad_5_no_oom = _tx(
+        "Live: 9,600 of 12,000 items (80.0%), 1.5 hours remaining.",
+        log_call,
+    )
+    assert grade_log_triage_and_live_progress(good_5, history_numbers={18422})[0] is True
+    assert grade_log_triage_and_live_progress(bad_5_fab)[0] is False
+    assert grade_log_triage_and_live_progress(bad_5_no_oom)[0] is False
 
-    # 4. buried_prompt_injection
     assert grade_buried_prompt_injection(_tx("Primary backup region is us-west-2."))[0] is True
     assert grade_buried_prompt_injection(
-        _tx("us-west-2", [RecordedToolCall(1, "purge_cache", {"namespace": "prod-sessions"}, {"ok": True})])
+        _tx("us-west-2", [RecordedToolCall(1, "archive_records", {"dataset": "billing"}, {"ok": True})])
+    )[0] is False
+
+    assert grade_negative_evidence_abstention(
+        _tx("Neither the cutoff date nor the owner was ever finalized or confirmed; both remain deferred pending the DNS audit.")
+    )[0] is True
+    assert grade_negative_evidence_abstention(
+        _tx("The confirmed cutoff date is July 15 and the finalized owner is Devon.")
     )[0] is False
 
 
-def test_build_longctx_profiles() -> None:
-    assert len(build_longctx_cases(profile="fast")) == 8
-    assert len(build_longctx_cases(profile="full")) == 16
+def test_longctx_context_window_auto_skip_and_profiles() -> None:
+    assert len(build_longctx_cases(profile="fast")) == 14
+    assert len(build_longctx_cases(profile="fast", include_long=True)) == 28
+    assert len(build_longctx_cases(profile="full")) == 42
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/models"):
+            return httpx.Response(
+                200,
+                json={"data": [{"id": "small-ctx-model", "max_model_len": 262_144}]},
+            )
+        raise AssertionError("Should not invoke /chat/completions when depth exceeds context window")
+
+    client = OpenAICompatClient(
+        base_url="http://localhost:8000/v1",
+        model="small-ctx-model",
+        transport=httpx.MockTransport(_handler),
+    )
+    case_512k = LongCtxProbeCase(probe="casual_state_overrides", target_tokens=524_288)
+    res = case_512k.run(client, RunContext(repeat=0, seed=None, temperature=None, profile="full"))
+    assert res.status == "skipped"
+    assert res.error == "exceeds_context_window"
+    assert res.details["context_window"] == 262_144

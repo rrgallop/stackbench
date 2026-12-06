@@ -50,6 +50,7 @@ def build_registry(
     perf_contexts: list[int] | None = None,
     perf_concurrencies: list[int] | None = None,
     longctx_depths: list[int] | None = None,
+    include_long: bool = False,
     reso_mode: str | None = None,
     include_vision: bool = True,
     with_anchor: bool = False,
@@ -66,7 +67,7 @@ def build_registry(
     reg.cases.extend(build_reso_cases(profile=profile, mode=reso_mode))
     reg.cases.extend(build_git_workflow_cases())
     reg.cases.extend(build_agent_cases())
-    reg.cases.extend(build_longctx_cases(profile=profile, depths=longctx_depths))
+    reg.cases.extend(build_longctx_cases(profile=profile, depths=longctx_depths, include_long=include_long))
     reg.cases.extend(build_structured_cases())
     if include_vision:
         reg.cases.extend(build_vision_cases())

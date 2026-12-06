@@ -151,6 +151,8 @@ def run_benchmark(
         job_extra = dict(extra or {})
         job_extra.setdefault("run_dir", str(out_dir))
         job_extra.setdefault("transcripts_dir", str(out_dir / "transcripts"))
+        if metadata.context_window > 0:
+            job_extra.setdefault("context_window", metadata.context_window)
         ctx = RunContext(
             repeat=job.repeat,
             seed=job.seed,

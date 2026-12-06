@@ -97,6 +97,48 @@ class OpenAICompatClient:
         self.timeout_s = timeout_s
         self._transport = transport
         self._supports_stream_options = True
+        self._model_context_cache: dict[str, int] = {}
+
+    def get_model_context_window(self, model: str | None = None) -> int:
+        target = model or self.model
+        if target in self._model_context_cache:
+            return self._model_context_cache[target]
+        url = f"{self.base_url}/models"
+        headers = {"Accept": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        timeout = httpx.Timeout(connect=10.0, read=15.0, write=10.0, pool=10.0)
+        client_kwargs: dict[str, Any] = {"timeout": timeout}
+        if self._transport is not None:
+            client_kwargs["transport"] = self._transport
+        found = 0
+        try:
+            with httpx.Client(**client_kwargs) as http:
+                resp = http.get(url, headers=headers)
+                if resp.status_code == 200:
+                    payload = resp.json()
+                    for item in payload.get("data") or []:
+                        if not isinstance(item, dict):
+                            continue
+                        if str(item.get("id", "")) != target:
+                            continue
+                        for key in (
+                            "max_model_len",
+                            "context_window",
+                            "context_length",
+                            "max_context_length",
+                            "n_ctx_train",
+                        ):
+                            val = item.get(key)
+                            if isinstance(val, int) and val > 0:
+                                found = val
+                                break
+                        if found:
+                            break
+        except Exception:
+            found = 0
+        self._model_context_cache[target] = found
+        return found
 
     def _build_headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
