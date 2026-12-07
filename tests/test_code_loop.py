@@ -107,9 +107,11 @@ def test_code_loop_executes_tools_and_finishes(tmp_path: Path) -> None:
     assert (ws / "ans.txt").read_text(encoding="utf-8") == "ok\n"
     assert transcript_file.is_file()
     tx_rows = [json.loads(line) for line in transcript_file.read_text(encoding="utf-8").splitlines()]
-    assert len(tx_rows) == 2
-    assert tx_rows[0]["tool_calls"][0]["name"] == "write_file"
-    assert tx_rows[1]["stop_reason"] == "completed"
+    step_rows = [r for r in tx_rows if r.get("event") != "start"]
+    assert tx_rows[0]["event"] == "start"
+    assert len(step_rows) == 2
+    assert step_rows[0]["tool_calls"][0]["name"] == "write_file"
+    assert step_rows[1]["stop_reason"] == "completed"
 
 
 def test_code_loop_detects_four_identical_tool_calls(tmp_path: Path) -> None:

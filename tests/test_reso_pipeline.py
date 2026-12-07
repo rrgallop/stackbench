@@ -79,5 +79,5 @@ def test_non_clean_completion_fails_strict_pass_while_reporting_checks(tmp_path:
     assert res.passed is False
     assert res.status == "fail"
     assert res.checks_total == 10
-    assert res.transcript_path == "transcripts/isolated_m1_r0.jsonl"
-    assert (tdir / "isolated_m1_r0.jsonl").is_file()
+    assert res.transcript_path == "transcripts/reso_pipeline__isolated_m1_r0.jsonl"
+    assert (tdir / "reso_pipeline__isolated_m1_r0.jsonl").is_file()

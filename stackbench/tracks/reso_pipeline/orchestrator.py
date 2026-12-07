@@ -25,6 +25,7 @@ from stackbench.sandbox import (
 )
 from stackbench.schema import CaseResult
 from stackbench.tracks.reso_pipeline.generator import generate_dataset
+from stackbench.transcripts import append_transcript_record, resolve_transcript_path
 
 RESO_ROOT = Path(__file__).resolve().parent
 SPECS_DIR = RESO_ROOT / "specs"
@@ -309,15 +310,7 @@ def _prepare_workspace(
 def _resolve_transcript_paths(
     ctx: RunContext, case_id: str
 ) -> tuple[Path | None, str | None]:
-    tdir_raw = ctx.extra.get("transcripts_dir")
-    if not tdir_raw:
-        return None, None
-    tdir = Path(str(tdir_raw))
-    fname = f"{case_id}_r{ctx.repeat}.jsonl"
-    abs_path = tdir / fname
-    if abs_path.exists():
-        abs_path.unlink()
-    return abs_path, f"transcripts/{fname}"
+    return resolve_transcript_path(ctx, "reso_pipeline", case_id)
 
 
 @dataclass
@@ -419,6 +412,24 @@ class ResoIsolatedMilestoneCase:
             )
             passed_strict = checks_all_green and completed_cleanly
             score = (m_grade.passed / 10.0) if m_grade.total else 0.0
+            failed_checks = sorted(k for k, ok in grade.checks.items() if not ok)
+            append_transcript_record(
+                t_abs,
+                {
+                    "event": "grade",
+                    "track": self.track,
+                    "case_id": self.case_id,
+                    "repeat": ctx.repeat,
+                    "milestone": self.milestone,
+                    "passed": passed_strict,
+                    "checks_passed": m_grade.passed,
+                    "checks_total": 10,
+                    "regressions": regressions,
+                    "stop_reason": loop_res.stop_reason,
+                    "failure_reasons": failed_checks,
+                    "telemetry": loop_res.telemetry,
+                },
+            )
 
             return CaseResult(
                 track=self.track,
@@ -582,6 +593,25 @@ class ResoContinuousCase:
 
             overall_stop = "completed" if all_completed_cleanly else (first_non_clean_stop or "incomplete")
             passed_strict = final_checks_passed == 60 and all_completed_cleanly
+            append_transcript_record(
+                t_abs,
+                {
+                    "event": "grade",
+                    "track": self.track,
+                    "case_id": self.case_id,
+                    "repeat": ctx.repeat,
+                    "passed": passed_strict,
+                    "checks_passed": final_checks_passed,
+                    "checks_total": 60,
+                    "regressions": total_regressions,
+                    "stop_reason": overall_stop,
+                    "failure_reasons": [
+                        f"M{m['milestone']}:{m['passed']}/{m['total']}"
+                        for m in milestone_history
+                        if m["passed"] < m["total"] or not m["completed_cleanly"]
+                    ],
+                },
+            )
             return CaseResult(
                 track=self.track,
                 track_version=TRACK_VERSIONS["reso_pipeline"],
@@ -624,7 +654,7 @@ def build_reso_cases(
     *, profile: str = "fast", mode: str | None = None
 ) -> list[ResoIsolatedMilestoneCase | ResoContinuousCase]:
     if mode is None and profile == "fast":
-        return [ResoIsolatedMilestoneCase(milestone=2), ResoIsolatedMilestoneCase(milestone=6)]
+        return [ResoIsolatedMilestoneCase(milestone=6)]
 
     effective_mode = mode or ("both" if profile == "full" else "isolated")
     cases: list[ResoIsolatedMilestoneCase | ResoContinuousCase] = []

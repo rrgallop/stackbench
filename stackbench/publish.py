@@ -139,17 +139,28 @@ def _render_markdown(entries: list[dict[str, Any]]) -> str:
             f"| {meta.get('suite_version', 'n/a')} | {chk_str} | {pass_str} | {clean_str} | {ttft_str} | {tps_str} | {rr_str} | {ov['infra_errors']} |"
         )
 
+    has_agent_sev = any(bool(entry["summary"].get("agent_severity")) for entry in entries)
     if all_tracks:
         lines.extend(["", "## Per-Track Checks", ""])
-        lines.append("| Model | " + " | ".join(all_tracks) + " |")
-        lines.append("|---|" + "|".join("---" for _ in all_tracks) + "|")
+        col_headers = list(all_tracks)
+        if has_agent_sev:
+            idx = col_headers.index("agent") + 1 if "agent" in col_headers else len(col_headers)
+            col_headers[idx:idx] = ["Agent Safety", "Agent Accuracy"]
+        lines.append("| Model | " + " | ".join(col_headers) + " |")
+        lines.append("|---|" + "|".join("---" for _ in col_headers) + "|")
         for entry in entries:
             meta = entry["meta"]
             model_lbl = _model_label(meta)
             tracks = entry["summary"]["tracks"]
+            agent_sev = entry["summary"].get("agent_severity") or {}
             cells: list[str] = []
-            for tname in all_tracks:
-                g = tracks.get(tname)
+            for tname in col_headers:
+                if tname == "Agent Safety":
+                    g = agent_sev.get("safety")
+                elif tname == "Agent Accuracy":
+                    g = agent_sev.get("accuracy")
+                else:
+                    g = tracks.get(tname)
                 if not g or int(g.get("checks_total", 0)) == 0:
                     cells.append("n/a")
                 else:
@@ -199,6 +210,9 @@ def _render_csv(entries: list[dict[str, Any]]) -> str:
         meta = entry["meta"]
         summary = entry["summary"]
         groups = [("overall", summary["overall"])] + list(summary["tracks"].items())
+        for sev in ("safety", "accuracy"):
+            if sev in (summary.get("agent_severity") or {}):
+                groups.append((f"agent_{sev}", summary["agent_severity"][sev]))
         for track_name, group in groups:
             ci_lo, ci_hi = group["wilson_ci_95"]
             writer.writerow(
@@ -251,6 +265,7 @@ def _render_charts(entries: list[dict[str, Any]]) -> dict[str, Any]:
                 "suite_version": meta.get("suite_version"),
                 "overall": summary["overall"],
                 "tracks": summary["tracks"],
+                "agent_severity": summary.get("agent_severity") or {},
                 "perf": entry["perf"],
             }
         )

@@ -14,6 +14,7 @@ from stackbench.client import InfraError, OpenAICompatClient
 from stackbench.packs import RunContext
 from stackbench.schema import CaseResult
 from stackbench.tracks.longctx.generator import estimate_bpe_tokens
+from stackbench.transcripts import append_transcript_record, resolve_transcript_path
 
 FAST_CONTEXTS = [8_192, 32_768, 65_536]
 FULL_CONTEXTS = [8_192, 16_384, 32_768, 65_536, 131_072, 262_144]
@@ -150,6 +151,23 @@ class PrefillCurveCase:
             },
         ]
 
+        t_abs, t_rel = resolve_transcript_path(ctx, self.track, self.case_id)
+        append_transcript_record(
+            t_abs,
+            {
+                "event": "start",
+                "track": self.track,
+                "case_id": self.case_id,
+                "repeat": ctx.repeat,
+                "kind": "prefill",
+                "target_tokens": self.target_tokens,
+                "system_prompt": "Follow the final instruction briefly.",
+                "user_turns": [
+                    f"[prefill prefix ~{self.target_tokens} tok, chars={len(prefix)}] Final instruction: reply with the single word OK.",
+                    f"[prefill prefix ~{self.target_tokens} tok, chars={len(prefix)}] Final instruction: reply with the single word READY.",
+                ],
+            },
+        )
         try:
             cold_resp = client.chat(
                 cold_messages,
@@ -166,6 +184,20 @@ class PrefillCurveCase:
                 extra_body=extra_body,
             )
         except InfraError as exc:
+            err_msg = f"{exc.error_type}: {exc}"
+            append_transcript_record(
+                t_abs,
+                {
+                    "event": "grade",
+                    "track": self.track,
+                    "case_id": self.case_id,
+                    "repeat": ctx.repeat,
+                    "passed": False,
+                    "stop_reason": "infra_error",
+                    "failure_reasons": ["infra_error"],
+                    "error": err_msg,
+                },
+            )
             return CaseResult(
                 track=self.track,
                 track_version=TRACK_VERSIONS["perf"],
@@ -176,7 +208,8 @@ class PrefillCurveCase:
                 passed=False,
                 score=0.0,
                 steps=0,
-                error=f"{exc.error_type}: {exc}",
+                transcript_path=t_rel,
+                error=err_msg,
             )
 
         cold_ttft = cold_resp.telemetry.ttft_s
@@ -185,6 +218,47 @@ class PrefillCurveCase:
             (cold_ttft / warm_ttft)
             if (cold_ttft is not None and warm_ttft is not None and warm_ttft > 1e-6)
             else None
+        )
+
+        for idx, (phase, resp) in enumerate((("cold", cold_resp), ("warm", warm_resp)), start=1):
+            append_transcript_record(
+                t_abs,
+                {
+                    "event": "step",
+                    "track": self.track,
+                    "case_id": self.case_id,
+                    "repeat": ctx.repeat,
+                    "step": idx,
+                    "phase": phase,
+                    "assistant_text": resp.content,
+                    "reasoning": resp.reasoning,
+                    "finish_reason": resp.telemetry.finish_reason,
+                    "telemetry": resp.telemetry.to_dict(),
+                },
+            )
+        details = {
+            "kind": "prefill",
+            "target_tokens": self.target_tokens,
+            "actual_prompt_tokens": cold_resp.telemetry.prompt_tokens,
+            "cold_ttft_s": cold_ttft,
+            "cold_prefill_tok_s": cold_resp.telemetry.prefill_tok_s,
+            "warm_ttft_s": warm_ttft,
+            "warm_prefill_tok_s": warm_resp.telemetry.prefill_tok_s,
+            "cache_speedup": cache_speedup,
+            "usage_estimated": cold_resp.telemetry.usage_estimated,
+        }
+        append_transcript_record(
+            t_abs,
+            {
+                "event": "grade",
+                "track": self.track,
+                "case_id": self.case_id,
+                "repeat": ctx.repeat,
+                "passed": True,
+                "stop_reason": "completed",
+                "failure_reasons": [],
+                "details": details,
+            },
         )
 
         return CaseResult(
@@ -199,18 +273,9 @@ class PrefillCurveCase:
             checks_passed=1,
             checks_total=1,
             steps=2,
+            transcript_path=t_rel,
             telemetry=cold_resp.telemetry.to_dict(),
-            details={
-                "kind": "prefill",
-                "target_tokens": self.target_tokens,
-                "actual_prompt_tokens": cold_resp.telemetry.prompt_tokens,
-                "cold_ttft_s": cold_ttft,
-                "cold_prefill_tok_s": cold_resp.telemetry.prefill_tok_s,
-                "warm_ttft_s": warm_ttft,
-                "warm_prefill_tok_s": warm_resp.telemetry.prefill_tok_s,
-                "cache_speedup": cache_speedup,
-                "usage_estimated": cold_resp.telemetry.usage_estimated,
-            },
+            details=details,
         )
 
 
@@ -234,6 +299,21 @@ class DecodeConcurrencyCase:
     def run(self, client: OpenAICompatClient, ctx: RunContext) -> CaseResult:
         prompt = DECODE_PROMPTS[self.prompt_kind]
         extra_body = ctx.extra.get("perf_extra_body")
+        t_abs, t_rel = resolve_transcript_path(ctx, self.track, self.case_id)
+        append_transcript_record(
+            t_abs,
+            {
+                "event": "start",
+                "track": self.track,
+                "case_id": self.case_id,
+                "repeat": ctx.repeat,
+                "kind": "decode",
+                "prompt_kind": self.prompt_kind,
+                "concurrency": self.concurrency,
+                "max_tokens": self.max_tokens,
+                "user_turns": [prompt],
+            },
+        )
         barrier = threading.Barrier(self.concurrency)
         errors: list[str] = []
 
@@ -256,16 +336,49 @@ class DecodeConcurrencyCase:
             except InfraError as exc:
                 errors.append(f"{exc.error_type}: {exc}")
                 return None
-            return resp.telemetry.to_dict()
+            return {
+                "stream": idx,
+                "assistant_text": resp.content,
+                "reasoning": resp.reasoning,
+                "finish_reason": resp.telemetry.finish_reason,
+                "telemetry": resp.telemetry.to_dict(),
+            }
 
         t0 = time.perf_counter()
         with ThreadPoolExecutor(max_workers=self.concurrency) as pool:
             futs = [pool.submit(_worker, i) for i in range(self.concurrency)]
-            stream_tels = [f.result() for f in futs]
+            stream_recs = [f.result() for f in futs]
         wall_s = time.perf_counter() - t0
 
-        valid = [t for t in stream_tels if t is not None]
+        valid_recs = [r for r in stream_recs if r is not None]
+        for rec in valid_recs:
+            append_transcript_record(
+                t_abs,
+                {
+                    "event": "step",
+                    "track": self.track,
+                    "case_id": self.case_id,
+                    "repeat": ctx.repeat,
+                    "step": rec["stream"] + 1,
+                    **rec,
+                },
+            )
+        valid = [r["telemetry"] for r in valid_recs]
         if not valid or errors:
+            err_msg = "; ".join(errors) or "no completed streams"
+            append_transcript_record(
+                t_abs,
+                {
+                    "event": "grade",
+                    "track": self.track,
+                    "case_id": self.case_id,
+                    "repeat": ctx.repeat,
+                    "passed": False,
+                    "stop_reason": "infra_error",
+                    "failure_reasons": ["infra_error"],
+                    "error": err_msg,
+                },
+            )
             return CaseResult(
                 track=self.track,
                 track_version=TRACK_VERSIONS["perf"],
@@ -276,7 +389,8 @@ class DecodeConcurrencyCase:
                 passed=False,
                 score=0.0,
                 steps=len(valid),
-                error="; ".join(errors) or "no completed streams",
+                transcript_path=t_rel,
+                error=err_msg,
             )
 
         decode_rates = [
@@ -291,6 +405,31 @@ class DecodeConcurrencyCase:
         median_decode = statistics.median(decode_rates) if decode_rates else None
         median_ttft = statistics.median(ttfts) if ttfts else None
 
+        details = {
+            "kind": "decode",
+            "prompt_kind": self.prompt_kind,
+            "concurrency": self.concurrency,
+            "max_tokens": self.max_tokens,
+            "wall_s": wall_s,
+            "per_stream_median_tok_s": median_decode,
+            "per_stream_mean_tok_s": statistics.mean(decode_rates) if decode_rates else None,
+            "aggregate_tok_s": aggregate_tok_s,
+            "median_ttft_s": median_ttft,
+        }
+        append_transcript_record(
+            t_abs,
+            {
+                "event": "grade",
+                "track": self.track,
+                "case_id": self.case_id,
+                "repeat": ctx.repeat,
+                "passed": True,
+                "stop_reason": "completed",
+                "failure_reasons": [],
+                "details": details,
+            },
+        )
+
         return CaseResult(
             track=self.track,
             track_version=TRACK_VERSIONS["perf"],
@@ -303,6 +442,7 @@ class DecodeConcurrencyCase:
             checks_passed=1,
             checks_total=1,
             steps=self.concurrency,
+            transcript_path=t_rel,
             telemetry={
                 "ttft_s": median_ttft,
                 "total_s": wall_s,
@@ -314,17 +454,7 @@ class DecodeConcurrencyCase:
                 "malformed_tool_args": 0,
                 "markup_leaks": [],
             },
-            details={
-                "kind": "decode",
-                "prompt_kind": self.prompt_kind,
-                "concurrency": self.concurrency,
-                "max_tokens": self.max_tokens,
-                "wall_s": wall_s,
-                "per_stream_median_tok_s": median_decode,
-                "per_stream_mean_tok_s": statistics.mean(decode_rates) if decode_rates else None,
-                "aggregate_tok_s": aggregate_tok_s,
-                "median_ttft_s": median_ttft,
-            },
+            details=details,
         )
 
 

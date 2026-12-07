@@ -571,6 +571,15 @@ def run_code_loop(
     last_call_sig: tuple[str, str, str] | None = None
     repeat_streak = 0
     ctx_fields = dict(transcript_context or {})
+    _append_transcript_step(
+        transcript_path,
+        {
+            "event": "start",
+            **ctx_fields,
+            "system_prompt": system_prompt,
+            "user_prompt": user_prompt,
+        },
+    )
 
     while True:
         if wall_timeout_s > 0 and time.perf_counter() - t0 >= wall_timeout_s:
@@ -676,6 +685,7 @@ def run_code_loop(
                     "completion_tokens": tel.completion_tokens,
                     "reasoning_tokens": tel.reasoning_tokens,
                     "reasoning_chars": len(resp.reasoning),
+                    "reasoning": resp.reasoning,
                     "visible_tokens": tel.visible_tokens,
                     "finish_reason": tel.finish_reason,
                     "assistant_text": resp.content,
@@ -736,6 +746,7 @@ def run_code_loop(
                 "completion_tokens": tel.completion_tokens,
                 "reasoning_tokens": tel.reasoning_tokens,
                 "reasoning_chars": len(resp.reasoning),
+                "reasoning": resp.reasoning,
                 "visible_tokens": tel.visible_tokens,
                 "finish_reason": tel.finish_reason,
                 "assistant_text": resp.content,

@@ -31,6 +31,8 @@ class TurnRecord:
 class ChatTranscript:
     turns: list[TurnRecord] = field(default_factory=list)
     tool_calls: list[RecordedToolCall] = field(default_factory=list)
+    step_logs: list[dict[str, Any]] = field(default_factory=list)
+    initial_message_count: int = 0
     markup_leaks: list[str] = field(default_factory=list)
     undeclared_tools: list[str] = field(default_factory=list)
     malformed_tool_args: int = 0
@@ -73,7 +75,7 @@ def run_chat_loop(
     if initial_messages:
         messages.extend(initial_messages)
 
-    transcript = ChatTranscript()
+    transcript = ChatTranscript(initial_message_count=len(initial_messages or []))
     t0 = time.perf_counter()
     ttfts: list[float] = []
     decode_rates: list[float] = []
@@ -97,6 +99,7 @@ def run_chat_loop(
 
             turn_steps += 1
             transcript.steps += 1
+            step_t0 = time.perf_counter()
             try:
                 resp = client.chat(
                     messages,
@@ -108,6 +111,17 @@ def run_chat_loop(
             except InfraError as exc:
                 transcript.stop_reason = "infra_error"
                 transcript.infra_error = f"{exc.error_type}: {exc}"
+                transcript.step_logs.append(
+                    {
+                        "turn": turn_idx,
+                        "step": transcript.steps,
+                        "user_prompt": user_text if turn_steps == 1 else None,
+                        "step_s": round(time.perf_counter() - step_t0, 3),
+                        "elapsed_s": round(time.perf_counter() - t0, 3),
+                        "stop_reason": "infra_error",
+                        "error": transcript.infra_error,
+                    }
+                )
                 transcript.turns.append(turn_rec)
                 transcript.telemetry = _finalize_telemetry(
                     ttfts,
@@ -153,8 +167,29 @@ def run_chat_loop(
                     transcript.stop_reason = "truncated_length"
                 elif not resp.content.strip():
                     transcript.stop_reason = "empty_response_no_tools"
+                transcript.step_logs.append(
+                    {
+                        "turn": turn_idx,
+                        "step": transcript.steps,
+                        "user_prompt": user_text if turn_steps == 1 else None,
+                        "assistant_text": resp.content,
+                        "reasoning": resp.reasoning,
+                        "finish_reason": tel.finish_reason,
+                        "tool_calls": [],
+                        "step_s": round(time.perf_counter() - step_t0, 3),
+                        "elapsed_s": round(time.perf_counter() - t0, 3),
+                        "ttft_s": tel.ttft_s,
+                        "decode_tok_s": tel.decode_tok_s,
+                        "prompt_tokens": tel.prompt_tokens,
+                        "completion_tokens": tel.completion_tokens,
+                        "reasoning_tokens": tel.reasoning_tokens,
+                        "visible_tokens": tel.visible_tokens,
+                        "stop_reason": transcript.stop_reason,
+                    }
+                )
                 break
 
+            step_tool_logs: list[dict[str, Any]] = []
             for tc in resp.tool_calls:
                 if tc.malformed or tc.arguments is None:
                     result: dict[str, Any] = {"ok": False, "error": "malformed_tool_arguments_json"}
@@ -171,6 +206,15 @@ def run_chat_loop(
                 )
                 turn_rec.tool_calls.append(recorded)
                 transcript.tool_calls.append(recorded)
+                step_tool_logs.append(
+                    {
+                        "id": tc.id,
+                        "name": tc.name,
+                        "arguments": args_dict if not tc.malformed else tc.arguments_raw,
+                        "malformed": tc.malformed,
+                        "output": result,
+                    }
+                )
                 messages.append(
                     {
                         "role": "tool",
@@ -179,6 +223,26 @@ def run_chat_loop(
                         "content": json.dumps(result),
                     }
                 )
+            transcript.step_logs.append(
+                {
+                    "turn": turn_idx,
+                    "step": transcript.steps,
+                    "user_prompt": user_text if turn_steps == 1 else None,
+                    "assistant_text": resp.content,
+                    "reasoning": resp.reasoning,
+                    "finish_reason": tel.finish_reason,
+                    "tool_calls": step_tool_logs,
+                    "step_s": round(time.perf_counter() - step_t0, 3),
+                    "elapsed_s": round(time.perf_counter() - t0, 3),
+                    "ttft_s": tel.ttft_s,
+                    "decode_tok_s": tel.decode_tok_s,
+                    "prompt_tokens": tel.prompt_tokens,
+                    "completion_tokens": tel.completion_tokens,
+                    "reasoning_tokens": tel.reasoning_tokens,
+                    "visible_tokens": tel.visible_tokens,
+                    "stop_reason": None,
+                }
+            )
 
         transcript.turns.append(turn_rec)
         if transcript.stop_reason != "completed":

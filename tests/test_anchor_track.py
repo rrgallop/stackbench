@@ -9,6 +9,7 @@ import httpx
 from stackbench.client import OpenAICompatClient
 from stackbench.packs import RunContext
 from stackbench.tracks.anchor import (
+    POLYGLOT_FAST_20,
     POLYGLOT_HARD_60,
     SWEBENCH_VERIFIED_SLICE_50,
     AiderPolyglotAnchorCase,
@@ -20,6 +21,11 @@ from stackbench.tracks.anchor import (
 
 
 def test_anchor_slices_and_preflight() -> None:
+    assert len(POLYGLOT_FAST_20) == 20
+    assert len(set(POLYGLOT_FAST_20)) == 20
+    fast_lang_counts = Counter(lang for lang, _slug in POLYGLOT_FAST_20)
+    assert dict(fast_lang_counts) == {"python": 5, "javascript": 5, "go": 5, "cpp": 5}
+
     assert len(POLYGLOT_HARD_60) == 60
     assert len(set(POLYGLOT_HARD_60)) == 60
     lang_counts = Counter(lang for lang, _slug in POLYGLOT_HARD_60)
@@ -35,8 +41,9 @@ def test_anchor_slices_and_preflight() -> None:
     assert isinstance(env["docker_daemon_ok"], bool)
     assert isinstance(env["swebench_package_installed"], bool)
 
-    assert build_anchor_cases(profile="fast") == []
-    assert len(build_anchor_cases(profile="fast", include_polyglot=True)) == 1
+    fast_cases = build_anchor_cases(profile="fast")
+    assert [c.case_id for c in fast_cases] == ["aider_polyglot_fast20"]
+    assert [c.case_id for c in build_anchor_cases(profile="fast", include_polyglot=True)] == ["aider_polyglot_hard60"]
     assert len(build_anchor_cases(profile="fast", include_polyglot=True, include_swebench=True)) == 2
 
 
@@ -126,3 +133,60 @@ def test_polyglot_native_two_turn_loop_end_to_end(tmp_path: Path) -> None:
     assert res.edit_apply_attempts == 2 and res.edit_apply_errors == 0
     assert res.details["passed_turn1"] == 0 and res.details["passed_turn2"] == 1
     assert res.details["languages_executed"] == ["python"]
+
+
+def test_polyglot_concurrent_workers_and_transcript(tmp_path: Path) -> None:
+    for slug in ("bowling", "dominoes"):
+        ex_dir = tmp_path / "python" / "exercises" / "practice" / slug
+        (ex_dir / ".docs").mkdir(parents=True)
+        (ex_dir / ".docs" / "instructions.md").write_text(f"Solve {slug}.", encoding="utf-8")
+        (ex_dir / f"{slug}.py").write_text("def solve():\n    return 0\n", encoding="utf-8")
+        (ex_dir / f"{slug}_test.py").write_text(
+            f"from {slug} import solve\ndef test_ok(): assert solve() == 1\n",
+            encoding="utf-8",
+        )
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        user_txt = body["messages"][-1]["content"]
+        slug = "bowling" if "bowling" in user_txt else "dominoes"
+        reply = f"{slug}.py\n<<<<<<< SEARCH\n    return 0\n=======\n    return 1\n>>>>>>> REPLACE\n"
+        sse = (
+            f"data: {json.dumps({'choices': [{'delta': {'content': reply}, 'finish_reason': 'stop'}]})}\n\n"
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, content=sse.encode("utf-8"), headers={"content-type": "text/event-stream"})
+
+    client = OpenAICompatClient(
+        base_url="http://localhost:8000/v1",
+        model="mock-coder",
+        transport=httpx.MockTransport(_handler),
+    )
+    tdir = tmp_path / "transcripts"
+    case = AiderPolyglotAnchorCase(slice_name="fast20", languages=["python"])
+    res = case.run(
+        client,
+        RunContext(
+            repeat=0,
+            seed=None,
+            temperature=0.0,
+            profile="fast",
+            extra={
+                "polyglot_dir": str(tmp_path),
+                "languages": ["python"],
+                "workers": 2,
+                "sandbox": "seatbelt",
+                "transcripts_dir": str(tdir),
+            },
+        ),
+    )
+    assert res.passed is True
+    assert res.checks_passed == 2 and res.checks_total == 2
+    assert res.transcript_path == "transcripts/anchor__aider_polyglot_fast20_r0.jsonl"
+    tx_lines = [
+        json.loads(line)
+        for line in (tdir / "anchor__aider_polyglot_fast20_r0.jsonl").read_text().splitlines()
+        if line.strip()
+    ]
+    assert len([r for r in tx_lines if r.get("event") == "step"]) == 2
+    assert tx_lines[-1]["event"] == "grade" and tx_lines[-1]["passed"] is True

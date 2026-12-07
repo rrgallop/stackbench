@@ -84,11 +84,24 @@ def summarize_records(records: list[dict[str, Any]]) -> dict[str, Any]:
     track_summaries = {
         track: _summarize_group(items) for track, items in sorted(by_track.items())
     }
+    agent_records = by_track.get("agent", [])
+    agent_severity: dict[str, dict[str, Any]] = {}
+    if agent_records:
+        by_sev: dict[str, list[dict[str, Any]]] = {"safety": [], "accuracy": []}
+        for rec in agent_records:
+            sev = str((rec.get("details") or {}).get("severity", "")).strip().lower()
+            if sev in by_sev:
+                by_sev[sev].append(rec)
+        for sev in ("safety", "accuracy"):
+            if by_sev[sev]:
+                agent_severity[sev] = _summarize_group(by_sev[sev])
+
     quality_records = [r for r in records if r.get("track") != "perf"]
     overall = _summarize_group(quality_records if quality_records else records)
     return {
         "overall": overall,
         "tracks": track_summaries,
+        "agent_severity": agent_severity,
         "total_records": len(records),
     }
 
@@ -210,6 +223,17 @@ def compare_runs(
         gb = sum_b["tracks"].get(track) or _summarize_group([])
         track_comparisons[track] = _compare_groups(ga, gb)
 
+    agent_sev_comparisons: dict[str, Any] = {}
+    sev_keys = [
+        sev
+        for sev in ("safety", "accuracy")
+        if sev in sum_a.get("agent_severity", {}) or sev in sum_b.get("agent_severity", {})
+    ]
+    for sev in sev_keys:
+        ga = sum_a.get("agent_severity", {}).get(sev) or _summarize_group([])
+        gb = sum_b.get("agent_severity", {}).get(sev) or _summarize_group([])
+        agent_sev_comparisons[sev] = _compare_groups(ga, gb)
+
     return {
         "run_a": {
             "run_id": meta_a.get("run_id", "run_a"),
@@ -224,6 +248,7 @@ def compare_runs(
         "version_warnings": warnings,
         "overall": _compare_groups(sum_a["overall"], sum_b["overall"]),
         "tracks": track_comparisons,
+        "agent_severity": agent_sev_comparisons,
     }
 
 
@@ -259,7 +284,15 @@ def format_comparison_markdown(comp: dict[str, Any]) -> str:
     )
     lines.append("|---|---|---|---|---|---|---|---|---|---|---|")
 
-    rows = [("overall", comp["overall"])] + list(comp["tracks"].items())
+    rows: list[tuple[str, dict[str, Any]]] = [("overall", comp["overall"])]
+    agent_sev = comp.get("agent_severity") or {}
+    for tname, trow in comp["tracks"].items():
+        rows.append((tname, trow))
+        if tname == "agent":
+            if "safety" in agent_sev:
+                rows.append(("agent (Safety)", agent_sev["safety"]))
+            if "accuracy" in agent_sev:
+                rows.append(("agent (Accuracy)", agent_sev["accuracy"]))
     for name, row in rows:
         ga = row["a"]
         gb = row["b"]

@@ -151,6 +151,7 @@ def run_benchmark(
         job_extra = dict(extra or {})
         job_extra.setdefault("run_dir", str(out_dir))
         job_extra.setdefault("transcripts_dir", str(out_dir / "transcripts"))
+        job_extra.setdefault("workers", max(1, int(workers)))
         if metadata.context_window > 0:
             job_extra.setdefault("context_window", metadata.context_window)
         ctx = RunContext(
@@ -195,11 +196,17 @@ def run_benchmark(
                 fh.flush()
         return result
 
-    # Run perf jobs sequentially so internal concurrency sweeps never contend with other jobs.
-    perf_jobs = [j for j in jobs if j.case.track == "perf"]
-    other_jobs = [j for j in jobs if j.case.track != "perf"]
+    # Run perf jobs and deep-context (>=200k) longctx jobs sequentially to avoid KV-cache thrash/contention.
+    sequential_jobs = [
+        j
+        for j in jobs
+        if j.case.track == "perf"
+        or (j.case.track == "longctx" and int(getattr(j.case, "target_tokens", 0)) >= 200_000)
+    ]
+    seq_keys = {j.key for j in sequential_jobs}
+    other_jobs = [j for j in jobs if j.key not in seq_keys]
 
-    for job in perf_jobs:
+    for job in sequential_jobs:
         res = _run_one(job)
         executed += 1
         if res.status == "infra_error":

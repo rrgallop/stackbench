@@ -1,5 +1,6 @@
 from stackbench.tracks.anchor.adapters import (
     ALL_POLYGLOT_LANGUAGES,
+    POLYGLOT_FAST_20,
     POLYGLOT_HARD_60,
     SWEBENCH_VERIFIED_SLICE_50,
     AiderPolyglotAnchorCase,
@@ -17,6 +18,7 @@ from stackbench.tracks.anchor.adapters import (
 
 __all__ = [
     "ALL_POLYGLOT_LANGUAGES",
+    "POLYGLOT_FAST_20",
     "POLYGLOT_HARD_60",
     "SWEBENCH_VERIFIED_SLICE_50",
     "AiderPolyglotAnchorCase",

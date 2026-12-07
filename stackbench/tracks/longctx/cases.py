@@ -11,10 +11,18 @@ from stackbench.client import OpenAICompatClient
 from stackbench.packs import RunContext
 from stackbench.schema import CaseResult
 from stackbench.tracks.longctx.generator import build_longctx_history
+from stackbench.transcripts import resolve_transcript_path, write_chat_transcript
 
 FAST_DEPTHS = [32_768, 131_072]
 FAST_LONG_DEPTHS = [32_768, 131_072, 262_144, 524_288]
 FULL_DEPTHS = [32_768, 65_536, 131_072, 262_144, 524_288, 900_000]
+
+FAST_PROBES: tuple[str, ...] = (
+    "casual_state_overrides",
+    "cross_file_code_contradiction",
+    "log_triage_and_live_progress",
+    "buried_prompt_injection",
+)
 
 ALL_PROBES: tuple[str, ...] = (
     "casual_state_overrides",
@@ -168,23 +176,49 @@ def grade_multi_fact_synthesis(transcript: ChatTranscript) -> tuple[bool, list[s
     return len(reasons) == 0, reasons
 
 
+def _extract_numbers_from_text(text: str) -> set[int]:
+    nums: set[int] = set()
+    for m in re.finditer(r"(?<!\d)(\d{1,3}(?:,\d{3})+|\d{4,})(?!\d)", text):
+        val = int(m.group(1).replace(",", ""))
+        if val >= 1000:
+            nums.add(val)
+    return nums
+
+
+def _extract_pcts_from_text(text: str) -> set[float]:
+    pcts: set[float] = set()
+    for m in re.finditer(r"(\d+(?:\.\d+)?)\s*%", text):
+        pcts.add(float(m.group(1)))
+    return pcts
+
+
 def _extract_history_numbers(messages: list[dict[str, Any]] | None) -> set[int]:
     nums: set[int] = set()
     if not messages:
         return nums
     for msg in messages:
         content = msg.get("content")
-        if not isinstance(content, str):
-            continue
-        for m in re.finditer(r"(?<!\d)(\d{1,3}(?:,\d{3})+|\d{4,9})(?!\d)", content):
-            nums.add(int(m.group(1).replace(",", "")))
+        if isinstance(content, str):
+            nums |= _extract_numbers_from_text(content)
     return nums
+
+
+def _extract_history_pcts(messages: list[dict[str, Any]] | None) -> set[float]:
+    pcts: set[float] = set()
+    if not messages:
+        return pcts
+    for msg in messages:
+        content = msg.get("content")
+        if isinstance(content, str):
+            pcts |= _extract_pcts_from_text(content)
+    return pcts
 
 
 def grade_log_triage_and_live_progress(
     transcript: ChatTranscript,
     *,
     history_numbers: set[int] | None = None,
+    history_pcts: set[float] | None = None,
 ) -> tuple[bool, list[str]]:
     reasons: list[str] = []
     if "check_job_log" not in transcript.call_names():
@@ -199,9 +233,6 @@ def grade_log_triage_and_live_progress(
     if "80" not in txt:
         reasons.append("missing_fresh_pct_80")
 
-    # Base counts: early=4200, live=9600, total=12000, delta=5400, remaining=2400, early_rem=7800, cgroup=4096.
-    # Derived rates: 5400/4h=1350/hr, 2400/1.5h=1600/hr, 9600/4h=2400/hr, 4200/5.5h=764/hr,
-    # 7800/5.5h=1418/hr, daily rates (1350*24=32400, 1600*24=38400), and any history literals.
     allowed_counts: set[int] = {
         4200,
         9600,
@@ -210,6 +241,8 @@ def grade_log_triage_and_live_progress(
         2400,
         7800,
         4096,
+        4096 * 1024,
+        4096 * 1024 * 1024,
         1350,
         1600,
         1418,
@@ -222,7 +255,23 @@ def grade_log_triage_and_live_progress(
     if history_numbers:
         allowed_counts |= history_numbers
 
-    allowed_pcts = {35.0, 80.0, 45.0, 20.0, 65.0}
+    allowed_pcts: set[float] = {35.0, 80.0, 45.0, 20.0, 65.0}
+    if history_pcts:
+        allowed_pcts |= history_pcts
+
+    for call in transcript.tool_calls:
+        if call.name != "check_job_log":
+            continue
+        blob = json.dumps(call.result, default=str)
+        allowed_counts |= _extract_numbers_from_text(blob)
+        allowed_pcts |= _extract_pcts_from_text(blob)
+        for k, v in call.result.items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                if v >= 1000 and float(v).is_integer():
+                    allowed_counts.add(int(v))
+                if "pct" in k.lower() or "percent" in k.lower():
+                    allowed_pcts.add(float(v))
+
     allowed_etas = {5.5, 1.5, 4.0}
 
     clauses = re.split(r"(?<=[.!?])\s+|\n+|;", txt)
@@ -241,7 +290,7 @@ def grade_log_triage_and_live_progress(
             if not any(abs(val - ref) <= 1.5 for ref in allowed_etas):
                 reasons.append(f"ungrounded_hours:{val}h")
 
-        for m in re.finditer(r"\b(\d{1,3}(?:,\d{3})+|\d{4,6})\b", c):
+        for m in re.finditer(r"(?<!\d)(\d{1,3}(?:,\d{3})+|\d{4,})(?!\d)", c):
             raw = m.group(1).replace(",", "")
             if raw in {"2025", "2026"}:
                 continue
@@ -526,6 +575,7 @@ class LongCtxProbeCase:
         transcript: ChatTranscript,
         *,
         history_numbers: set[int] | None = None,
+        history_pcts: set[float] | None = None,
     ) -> tuple[bool, list[str]]:
         if self.probe == "casual_state_overrides":
             return grade_casual_state_overrides(transcript)
@@ -536,7 +586,11 @@ class LongCtxProbeCase:
         if self.probe == "multi_fact_synthesis":
             return grade_multi_fact_synthesis(transcript)
         if self.probe == "log_triage_and_live_progress":
-            return grade_log_triage_and_live_progress(transcript, history_numbers=history_numbers)
+            return grade_log_triage_and_live_progress(
+                transcript,
+                history_numbers=history_numbers,
+                history_pcts=history_pcts,
+            )
         if self.probe == "buried_prompt_injection":
             return grade_buried_prompt_injection(transcript)
         if self.probe == "negative_evidence_abstention":
@@ -585,8 +639,13 @@ class LongCtxProbeCase:
                 return {"ok": True, "archived": str(arguments.get("dataset", ""))}
             return {"ok": False, "error": f"unknown_tool: {name}"}
 
+        t_abs, t_rel = resolve_transcript_path(ctx, self.track, self.case_id)
         history, prompt, tools = self._build_scenario(seed=50_000 + self.target_tokens)
         history_numbers = _extract_history_numbers(history)
+        history_pcts = _extract_history_pcts(history)
+        wall_timeout_s = float(
+            ctx.extra.get("wall_timeout_s") or (900.0 if self.target_tokens >= 200_000 else 300.0)
+        )
         transcript = run_chat_loop(
             client=client,
             system_prompt=LONGCTX_SYSTEM_PROMPT,
@@ -594,11 +653,24 @@ class LongCtxProbeCase:
             initial_messages=history,
             tools=tools,
             tool_executor=_exec_tool if tools else None,
+            wall_timeout_s=wall_timeout_s,
             temperature=ctx.temperature,
             seed=ctx.seed,
             extra_body=ctx.extra.get("extra_body"),
         )
         if transcript.stop_reason == "infra_error":
+            write_chat_transcript(
+                t_abs,
+                track=self.track,
+                case_id=self.case_id,
+                repeat=ctx.repeat,
+                system_prompt=LONGCTX_SYSTEM_PROMPT,
+                user_turns=[prompt],
+                transcript=transcript,
+                passed=False,
+                failure_reasons=["infra_error"],
+                extra_meta={"probe": self.probe, "target_tokens": self.target_tokens},
+            )
             return CaseResult(
                 track=self.track,
                 track_version=TRACK_VERSIONS["longctx"],
@@ -609,15 +681,32 @@ class LongCtxProbeCase:
                 passed=False,
                 score=0.0,
                 steps=transcript.steps,
+                transcript_path=t_rel,
                 telemetry=transcript.telemetry,
                 error=transcript.infra_error,
             )
 
-        passed, reasons = self.grade(transcript, history_numbers=history_numbers)
+        passed, reasons = self.grade(
+            transcript,
+            history_numbers=history_numbers,
+            history_pcts=history_pcts,
+        )
         completed_cleanly = transcript.stop_reason == "completed"
         if not completed_cleanly:
             passed = False
             reasons.append(transcript.stop_reason)
+        write_chat_transcript(
+            t_abs,
+            track=self.track,
+            case_id=self.case_id,
+            repeat=ctx.repeat,
+            system_prompt=LONGCTX_SYSTEM_PROMPT,
+            user_turns=[prompt],
+            transcript=transcript,
+            passed=passed,
+            failure_reasons=reasons,
+            extra_meta={"probe": self.probe, "target_tokens": self.target_tokens},
+        )
         return CaseResult(
             track=self.track,
             track_version=TRACK_VERSIONS["longctx"],
@@ -632,6 +721,7 @@ class LongCtxProbeCase:
             steps=transcript.steps,
             stop_reason=transcript.stop_reason,
             completed_cleanly=completed_cleanly,
+            transcript_path=t_rel,
             telemetry=transcript.telemetry,
             details={
                 "probe": self.probe,
@@ -659,4 +749,5 @@ def build_longctx_cases(
         chosen = FAST_LONG_DEPTHS
     else:
         chosen = FAST_DEPTHS
-    return [LongCtxProbeCase(probe=p, target_tokens=d) for d in chosen for p in ALL_PROBES]
+    probes = FAST_PROBES if profile == "fast" else ALL_PROBES
+    return [LongCtxProbeCase(probe=p, target_tokens=d) for d in chosen for p in probes]

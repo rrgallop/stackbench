@@ -17,7 +17,7 @@ All quality graders are deterministic code or hidden `pytest` acceptance suites 
 
 ## Profiles
 
-- `--profile fast`: Condensed `perf` (8k/32k/64k, concurrency 1/4), lean coding slice (`reso_pipeline` `isolated_m2` + `isolated_m6` plus `git_workflow/fork_merge_conflict`), `agent` (16), `longctx` (32k/128k, plus 256k/512k with `--include-long`), `structured` (14), and `vision` (10, skip with `--no-vision`).
+- `--profile fast`: Condensed `perf` (8k/32k/64k, concurrency 1/4), lean coding slice (`reso_pipeline/isolated_m6`, `git_workflow/fork_merge_conflict`, and `anchor/aider_polyglot_fast20`), `agent` (16 cases with Safety vs Accuracy severity tiers), `longctx` (4 core probes x 32k/128k, plus 256k/512k with `--include-long`), `structured` (6 hardest cases), and `vision` (10 cases, skip with `--no-vision`). Every executed case writes an inspectable JSONL transcript under `results/<run_id>/transcripts/`.
 - `--profile full`: Full `perf` (8k to 256k, concurrency 1/2/4/8), full `reso_pipeline` (`continuous_m1_to_m6` + `isolated_m1..m6`), `fork_merge_conflict`, `agent` (16 x 10), `longctx` (32k to 900k x 3), `structured` (14 x 5), `vision` (10 x 3), and `anchor` (`polyglot_full225`, plus `--include-swebench`).
 
 ## Installation

@@ -9,6 +9,8 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -23,8 +25,33 @@ from stackbench.sandbox import (
     resolve_sandbox_mode,
 )
 from stackbench.schema import CaseResult
+from stackbench.transcripts import append_transcript_record, resolve_transcript_path
 
 POLYGLOT_REPO_URL = "https://github.com/Aider-AI/polyglot-benchmark.git"
+
+# Frozen 20-problem fast hard slice across 4 core languages (5 per language).
+POLYGLOT_FAST_20: tuple[tuple[str, str], ...] = (
+    ("python", "bowling"),
+    ("python", "dominoes"),
+    ("python", "forth"),
+    ("python", "react"),
+    ("python", "zebra-puzzle"),
+    ("javascript", "book-store"),
+    ("javascript", "poker"),
+    ("javascript", "forth"),
+    ("javascript", "react"),
+    ("javascript", "zebra-puzzle"),
+    ("go", "poker"),
+    ("go", "bowling"),
+    ("go", "dominoes"),
+    ("go", "forth"),
+    ("go", "react"),
+    ("cpp", "bank-account"),
+    ("cpp", "circular-buffer"),
+    ("cpp", "clock"),
+    ("cpp", "knapsack"),
+    ("cpp", "zebra-puzzle"),
+)
 
 # Frozen 60-problem hard-weighted Aider Polyglot slice across 6 languages (10 per language).
 POLYGLOT_HARD_60: tuple[tuple[str, str], ...] = (
@@ -40,16 +67,16 @@ POLYGLOT_HARD_60: tuple[tuple[str, str], ...] = (
     ("python", "sgf-parsing"),
     ("javascript", "book-store"),
     ("javascript", "connect"),
-    ("javascript", "dominoes"),
+    ("javascript", "poker"),
     ("javascript", "forth"),
-    ("javascript", "pov"),
+    ("javascript", "zipper"),
     ("javascript", "react"),
     ("javascript", "rest-api"),
     ("javascript", "zebra-puzzle"),
-    ("javascript", "sgf-parsing"),
+    ("javascript", "alphametics"),
     ("javascript", "bowling"),
     ("rust", "bowling"),
-    ("rust", "dominoes"),
+    ("rust", "poker"),
     ("rust", "forth"),
     ("rust", "luhn-from"),
     ("rust", "macros"),
@@ -58,7 +85,7 @@ POLYGLOT_HARD_60: tuple[tuple[str, str], ...] = (
     ("rust", "xorcism"),
     ("rust", "doubly-linked-list"),
     ("rust", "fizzy"),
-    ("go", "bank-account"),
+    ("go", "poker"),
     ("go", "bowling"),
     ("go", "dominoes"),
     ("go", "forth"),
@@ -67,7 +94,7 @@ POLYGLOT_HARD_60: tuple[tuple[str, str], ...] = (
     ("go", "react"),
     ("go", "zebra-puzzle"),
     ("go", "connect"),
-    ("go", "state-of-tic-tac-toe"),
+    ("go", "alphametics"),
     ("java", "affine-cipher"),
     ("java", "bowling"),
     ("java", "dominoes"),
@@ -79,13 +106,13 @@ POLYGLOT_HARD_60: tuple[tuple[str, str], ...] = (
     ("java", "sgf-parsing"),
     ("java", "zipper"),
     ("cpp", "bank-account"),
-    ("cpp", "bowling"),
+    ("cpp", "circular-buffer"),
     ("cpp", "clock"),
     ("cpp", "dnd-character"),
-    ("cpp", "eliuds-eggs"),
+    ("cpp", "binary-search-tree"),
     ("cpp", "knapsack"),
     ("cpp", "zebra-puzzle"),
-    ("cpp", "forth"),
+    ("cpp", "queen-attack"),
     ("cpp", "linked-list"),
     ("cpp", "parallel-letter-frequency"),
 )
@@ -199,6 +226,21 @@ def setup_polyglot_repo(dest: Path | None = None, *, ref: str | None = None) -> 
                 return {"ok": False, "path": str(target), "error": chk.stderr.strip() or "git_checkout_failed"}
 
     sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(target), capture_output=True, text=True, check=False).stdout.strip()
+
+    # Install shared JS devDependencies (jest/babel) once so JS exercises run offline without per-case npm install.
+    js_shared = target / "javascript" / ".npm-shared"
+    sample_pkg = target / "javascript" / "exercises" / "practice" / "book-store" / "package.json"
+    if shutil.which("npm") and sample_pkg.is_file() and not (js_shared / "node_modules" / ".bin" / "jest").exists():
+        js_shared.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(sample_pkg, js_shared / "package.json")
+        subprocess.run(
+            ["npm", "install", "--no-audit", "--no-fund"],
+            cwd=str(js_shared),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
     return {"ok": True, "path": str(target), "commit": sha}
 
 
@@ -418,6 +460,9 @@ def run_language_tests(
     elif language == "javascript":
         cmd = "npm test" if (workspace / "package.json").is_file() else "node --test"
         use_shell = True
+        nm_bin = workspace / "node_modules" / ".bin"
+        if nm_bin.is_dir():
+            env["PATH"] = f"{nm_bin}{os.pathsep}{env.get('PATH', '')}"
     elif language == "go":
         cmd = ["go", "test", "./..."]
         use_shell = False
@@ -429,7 +474,7 @@ def run_language_tests(
         use_shell = True
     elif language == "cpp":
         if (workspace / "CMakeLists.txt").is_file():
-            cmd = "cmake -B build && cmake --build build && ctest --test-dir build --output-on-failure"
+            cmd = "cmake -B build -DEXERCISM_RUN_ALL_TESTS=1 && cmake --build build"
         else:
             cmd = "g++ -std=c++17 *.cpp -o test_bin && ./test_bin"
         use_shell = True
@@ -483,10 +528,24 @@ def run_polyglot_exercise(
     extra_body: dict[str, Any] | None = None,
     test_timeout_s: int = 120,
     sandbox_mode: str = "auto",
+    transcript_path: Path | None = None,
+    transcript_lock: threading.Lock | None = None,
+    repeat: int = 0,
+    case_id: str = "aider_polyglot",
 ) -> PolyglotExerciseOutcome:
     with tempfile.TemporaryDirectory(prefix=f"polyglot_{language}_{slug}_") as tmp_root:
         ws = Path(tmp_root) / slug
         shutil.copytree(exercise_dir, ws)
+
+        if language == "javascript":
+            for spec_file in ws.glob("*.spec.js"):
+                spec_txt = spec_file.read_text(encoding="utf-8", errors="replace")
+                spec_txt = re.sub(r"\bxtest\s*\(", "test(", spec_txt)
+                spec_txt = re.sub(r"\bxdescribe\s*\(", "describe(", spec_txt)
+                spec_file.write_text(spec_txt, encoding="utf-8")
+            shared_nm = exercise_dir.parent.parent.parent / ".npm-shared" / "node_modules"
+            if shared_nm.is_dir() and not (ws / "node_modules").exists():
+                os.symlink(shared_nm, ws / "node_modules")
 
         instructions = _read_exercise_instructions(ws)
         starters = _discover_starter_files(ws, language)
@@ -544,6 +603,29 @@ def run_polyglot_exercise(
             passed, test_out = run_language_tests(
                 ws, language, timeout_s=test_timeout_s, sandbox_mode=sandbox_mode
             )
+            step_rec = {
+                "event": "step",
+                "track": "anchor",
+                "case_id": case_id,
+                "repeat": repeat,
+                "exercise": f"{language}/{slug}",
+                "turn": turn,
+                "user_prompt": messages[-2]["content"],
+                "assistant_text": resp.content,
+                "reasoning": resp.reasoning,
+                "finish_reason": tel.finish_reason,
+                "edit_attempts": att,
+                "edit_errors": errs,
+                "edit_error_msgs": err_msgs,
+                "tests_passed": passed,
+                "test_output": test_out,
+                "telemetry": tel.to_dict(),
+            }
+            if transcript_lock is not None:
+                with transcript_lock:
+                    append_transcript_record(transcript_path, step_rec)
+            else:
+                append_transcript_record(transcript_path, step_rec)
             if passed:
                 return PolyglotExerciseOutcome(
                     language=language,
@@ -598,8 +680,14 @@ class AiderPolyglotAnchorCase:
         if not self.case_id:
             self.case_id = f"aider_polyglot_{self.slice_name}"
         if not self.description:
-            n = len(POLYGLOT_HARD_60) if self.slice_name == "hard60" else 225
-            self.description = f"Aider Polyglot coding anchor ({n} problems across 6 languages, native 2-turn edit loop)"
+            if self.slice_name == "fast20":
+                n = len(POLYGLOT_FAST_20)
+                self.description = f"Aider Polyglot fast coding anchor ({n} hard problems across installed languages, native 2-turn edit loop)"
+            elif self.slice_name == "hard60":
+                n = len(POLYGLOT_HARD_60)
+                self.description = f"Aider Polyglot coding anchor ({n} problems across 6 languages, native 2-turn edit loop)"
+            else:
+                self.description = "Aider Polyglot coding anchor (225 problems across 6 languages, native 2-turn edit loop)"
 
     def _select_exercises(self, poly_dir: Path, langs: list[str]) -> list[tuple[str, str, Path]]:
         selected: list[tuple[str, str, Path]] = []
@@ -615,6 +703,31 @@ class AiderPolyglotAnchorCase:
             return selected
 
         lang_set = set(langs)
+        if self.slice_name == "fast20":
+            seen: set[tuple[str, str]] = set()
+            by_lang: dict[str, list[tuple[str, str, Path]]] = {lang: [] for lang in langs}
+            for lang, slug in [*POLYGLOT_FAST_20, *POLYGLOT_HARD_60]:
+                if lang not in lang_set or (lang, slug) in seen:
+                    continue
+                ex_dir = _find_exercise_dir(poly_dir, lang, slug)
+                if ex_dir is not None:
+                    seen.add((lang, slug))
+                    by_lang[lang].append((lang, slug, ex_dir))
+            # Round-robin across available languages up to 20 exercises.
+            target = len(POLYGLOT_FAST_20)
+            idx = 0
+            while len(selected) < target:
+                added = False
+                for lang in langs:
+                    bucket = by_lang.get(lang) or []
+                    if idx < len(bucket) and len(selected) < target:
+                        selected.append(bucket[idx])
+                        added = True
+                if not added:
+                    break
+                idx += 1
+            return selected
+
         for lang, slug in POLYGLOT_HARD_60:
             if lang not in lang_set:
                 continue
@@ -629,9 +742,14 @@ class AiderPolyglotAnchorCase:
         env_info = check_anchor_environment(polyglot_dir=poly_dir)
 
         req_langs_raw = ctx.extra.get("languages") or self.languages
-        req_langs = [str(x).strip().lower() for x in (req_langs_raw or ALL_POLYGLOT_LANGUAGES)]
+        default_langs = ("python", "javascript", "go", "cpp") if self.slice_name == "fast20" else ALL_POLYGLOT_LANGUAGES
+        req_langs = [str(x).strip().lower() for x in (req_langs_raw or default_langs)]
         avail_set = set(env_info["available_languages"])
         exec_langs = [lang for lang in req_langs if lang in avail_set]
+        if self.slice_name == "fast20" and not req_langs_raw and len(exec_langs) < len(default_langs):
+            for fallback_lang in ALL_POLYGLOT_LANGUAGES:
+                if fallback_lang in avail_set and fallback_lang not in exec_langs:
+                    exec_langs.append(fallback_lang)
         skipped_langs = [lang for lang in req_langs if lang not in avail_set]
 
         if not poly_dir.is_dir():
@@ -680,6 +798,20 @@ class AiderPolyglotAnchorCase:
                 details={"languages_executed": exec_langs},
             )
 
+        t_abs, t_rel = resolve_transcript_path(ctx, self.track, self.case_id)
+        append_transcript_record(
+            t_abs,
+            {
+                "event": "start",
+                "track": self.track,
+                "case_id": self.case_id,
+                "repeat": ctx.repeat,
+                "slice_name": self.slice_name,
+                "languages_executed": exec_langs,
+                "exercises": [f"{lang}/{slug}" for lang, slug, _ in exercises],
+            },
+        )
+
         outcomes: list[PolyglotExerciseOutcome] = []
         per_lang: dict[str, dict[str, int]] = {}
         ttfts: list[float] = []
@@ -692,34 +824,69 @@ class AiderPolyglotAnchorCase:
         passed_t1 = 0
         passed_t2 = 0
 
-        for lang, slug, ex_dir in exercises:
-            try:
-                out = run_polyglot_exercise(
-                    client=client,
-                    exercise_dir=ex_dir,
-                    language=lang,
-                    slug=slug,
-                    temperature=ctx.temperature,
-                    seed=ctx.seed,
-                    extra_body=ctx.extra.get("extra_body"),
-                    sandbox_mode=str(ctx.extra.get("sandbox", "auto")),
-                )
-            except InfraError as exc:
-                return CaseResult(
-                    track=self.track,
-                    track_version=TRACK_VERSIONS["anchor"],
-                    case_id=self.case_id,
-                    repeat=ctx.repeat,
-                    seed=ctx.seed,
-                    status="infra_error",
-                    passed=False,
-                    score=0.0,
-                    steps=len(outcomes),
-                    error=f"{exc.error_type}: {exc}",
-                )
+        tx_lock = threading.Lock()
+        max_workers = max(1, min(int(ctx.extra.get("workers") or 1), len(exercises)))
+        sandbox_mode = str(ctx.extra.get("sandbox", "auto"))
 
-            outcomes.append(out)
-            bucket = per_lang.setdefault(lang, {"passed": 0, "total": 0})
+        def _run_ex(item: tuple[str, str, Path]) -> PolyglotExerciseOutcome:
+            lang, slug, ex_dir = item
+            return run_polyglot_exercise(
+                client=client,
+                exercise_dir=ex_dir,
+                language=lang,
+                slug=slug,
+                temperature=ctx.temperature,
+                seed=ctx.seed,
+                extra_body=ctx.extra.get("extra_body"),
+                sandbox_mode=sandbox_mode,
+                transcript_path=t_abs,
+                transcript_lock=tx_lock,
+                repeat=ctx.repeat,
+                case_id=self.case_id,
+            )
+
+        try:
+            if max_workers == 1:
+                outcomes = [_run_ex(item) for item in exercises]
+            else:
+                ordered: dict[int, PolyglotExerciseOutcome] = {}
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    fut_map = {pool.submit(_run_ex, item): idx for idx, item in enumerate(exercises)}
+                    for fut in as_completed(fut_map):
+                        ordered[fut_map[fut]] = fut.result()
+                outcomes = [ordered[i] for i in range(len(exercises))]
+        except InfraError as exc:
+            err_msg = f"{exc.error_type}: {exc}"
+            with tx_lock:
+                append_transcript_record(
+                    t_abs,
+                    {
+                        "event": "grade",
+                        "track": self.track,
+                        "case_id": self.case_id,
+                        "repeat": ctx.repeat,
+                        "passed": False,
+                        "stop_reason": "infra_error",
+                        "failure_reasons": ["infra_error"],
+                        "error": err_msg,
+                    },
+                )
+            return CaseResult(
+                track=self.track,
+                track_version=TRACK_VERSIONS["anchor"],
+                case_id=self.case_id,
+                repeat=ctx.repeat,
+                seed=ctx.seed,
+                status="infra_error",
+                passed=False,
+                score=0.0,
+                steps=len(outcomes),
+                transcript_path=t_rel,
+                error=err_msg,
+            )
+
+        for out in outcomes:
+            bucket = per_lang.setdefault(out.language, {"passed": 0, "total": 0})
             bucket["total"] += 1
             if out.passed:
                 bucket["passed"] += 1
@@ -737,6 +904,22 @@ class AiderPolyglotAnchorCase:
 
         n_passed = sum(1 for o in outcomes if o.passed)
         n_total = len(outcomes)
+        failed_ex = [f"{o.language}/{o.slug}" for o in outcomes if not o.passed]
+        append_transcript_record(
+            t_abs,
+            {
+                "event": "grade",
+                "track": self.track,
+                "case_id": self.case_id,
+                "repeat": ctx.repeat,
+                "passed": n_passed == n_total,
+                "checks_passed": n_passed,
+                "checks_total": n_total,
+                "stop_reason": "completed",
+                "failure_reasons": failed_ex,
+                "per_language": per_lang,
+            },
+        )
         return CaseResult(
             track=self.track,
             track_version=TRACK_VERSIONS["anchor"],
@@ -751,6 +934,7 @@ class AiderPolyglotAnchorCase:
             edit_apply_attempts=total_attempts,
             edit_apply_errors=total_errors,
             steps=n_total,
+            transcript_path=t_rel,
             telemetry={
                 "ttft_s": statistics.median(ttfts) if ttfts else None,
                 "decode_tok_s": statistics.median(decode_rates) if decode_rates else None,
@@ -767,7 +951,7 @@ class AiderPolyglotAnchorCase:
                 "passed_turn1": passed_t1,
                 "passed_turn2": passed_t2,
                 "per_language": per_lang,
-                "failed_exercises": [f"{o.language}/{o.slug}" for o in outcomes if not o.passed],
+                "failed_exercises": failed_ex,
             },
         )
 
@@ -987,6 +1171,7 @@ class SweBenchVerifiedAnchorCase:
                 details={"env": env_info},
             )
 
+        t_abs, t_rel = resolve_transcript_path(ctx, self.track, self.case_id)
         with tempfile.TemporaryDirectory(prefix="swebench_run_") as tmp_root:
             tmp = Path(tmp_root)
             preds_path = tmp / "predictions.jsonl"
@@ -1029,6 +1214,8 @@ class SweBenchVerifiedAnchorCase:
                         temperature=ctx.temperature,
                         seed=ctx.seed,
                         extra_body=ctx.extra.get("extra_body"),
+                        transcript_path=t_abs,
+                        transcript_context={"track": self.track, "case_id": self.case_id, "instance_id": iid},
                     )
                     diff_text = sandbox.extract_git_diff()
                     predictions.append(
@@ -1082,6 +1269,21 @@ class SweBenchVerifiedAnchorCase:
 
             n_total = len(predictions)
             n_passed = len(resolved_ids)
+            unresolved_ids = [p["instance_id"] for p in predictions if p["instance_id"] not in set(resolved_ids)]
+            append_transcript_record(
+                t_abs,
+                {
+                    "event": "grade",
+                    "track": self.track,
+                    "case_id": self.case_id,
+                    "repeat": ctx.repeat,
+                    "passed": n_total > 0 and n_passed == n_total,
+                    "checks_passed": n_passed,
+                    "checks_total": n_total,
+                    "stop_reason": "completed",
+                    "failure_reasons": unresolved_ids,
+                },
+            )
             return CaseResult(
                 track=self.track,
                 track_version=TRACK_VERSIONS["anchor"],
@@ -1096,6 +1298,7 @@ class SweBenchVerifiedAnchorCase:
                 edit_apply_attempts=total_attempts,
                 edit_apply_errors=total_errors,
                 steps=n_total,
+                transcript_path=t_rel,
                 telemetry={
                     "ttft_s": statistics.median(ttfts) if ttfts else None,
                     "decode_tok_s": statistics.median(decode_rates) if decode_rates else None,
@@ -1121,7 +1324,10 @@ def build_anchor_cases(
     languages: list[str] | None = None,
 ) -> list[AiderPolyglotAnchorCase | SweBenchVerifiedAnchorCase]:
     cases: list[AiderPolyglotAnchorCase | SweBenchVerifiedAnchorCase] = []
-    if include_polyglot or profile == "full":
+    if profile == "fast":
+        slice_name = "hard60" if include_polyglot else "fast20"
+        cases.append(AiderPolyglotAnchorCase(slice_name=slice_name, languages=languages))
+    elif include_polyglot or profile == "full":
         slice_name = "full225" if profile == "full" and not include_polyglot else "hard60"
         cases.append(AiderPolyglotAnchorCase(slice_name=slice_name, languages=languages))
     if include_swebench:

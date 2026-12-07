@@ -25,16 +25,16 @@ def test_v03_version_and_profile_composition(capsys) -> None:
     for c in fast_reg.cases:
         fast_by_track.setdefault(c.track, []).append(c.case_id)
 
-    assert fast_by_track["reso_pipeline"] == ["isolated_m2", "isolated_m6"]
+    assert fast_by_track["reso_pipeline"] == ["isolated_m6"]
     assert fast_by_track["git_workflow"] == ["fork_merge_conflict"]
     assert len(fast_by_track["agent"]) == 16
-    assert len(fast_by_track["longctx"]) == 14
-    assert len(fast_by_track["structured"]) == 14
+    assert len(fast_by_track["longctx"]) == 8
+    assert len(fast_by_track["structured"]) == 6
     assert len(fast_by_track["vision"]) == 10
-    assert "anchor" not in fast_by_track
+    assert fast_by_track["anchor"] == ["aider_polyglot_fast20"]
 
     fast_long = build_registry(profile="fast", include_long=True)
-    assert sum(1 for c in fast_long.cases if c.track == "longctx") == 28
+    assert sum(1 for c in fast_long.cases if c.track == "longctx") == 16
 
     full_reg = build_registry(profile="full", include_swebench=True)
     full_by_track: dict[str, list[str]] = {}

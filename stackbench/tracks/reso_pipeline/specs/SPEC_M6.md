@@ -12,6 +12,7 @@ A regional data vendor has started delivering v2 CSV and NDJSON drops alongside 
 Multi-tenant API callers now authenticate with an `X-Workspace-Scope` header validated against the `RESO_API_KEYS_JSON` environment variable (a JSON object mapping API keys to lists of allowed district names).
 - Enforce workspace scoping on all `/api/*` endpoints except `GET /api/health`.
 - Security policy is strictly fail-closed: any missing, unknown, empty, or misconfigured key/scope configuration must return HTTP `403` and must never fall back to exposing metro-wide data.
+- An empty, null, or malformed district list for a single key in `RESO_API_KEYS_JSON` must deny only that key (HTTP `403`) without invalidating other valid keys in the same mapping, while an unset, non-object, or unparseable `RESO_API_KEYS_JSON` must fail closed globally with HTTP `403`.
 - Scoped callers must only see data for their permitted districts across `/api/listings` and `/api/analytics/summary`, and any explicit request targeting a district or listing outside the caller's allowed scope must return HTTP `403`.
 
 ## Ticket 3: Pacific/Eastern DST Calendar-Day Discrepancy on `/api/analytics/summary`

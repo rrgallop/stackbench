@@ -69,7 +69,7 @@ def build_registry(
     reg.cases.extend(build_git_workflow_cases())
     reg.cases.extend(build_agent_cases())
     reg.cases.extend(build_longctx_cases(profile=profile, depths=longctx_depths, include_long=include_long))
-    reg.cases.extend(build_structured_cases())
+    reg.cases.extend(build_structured_cases(profile=profile))
     if include_vision:
         reg.cases.extend(build_vision_cases())
     reg.cases.extend(

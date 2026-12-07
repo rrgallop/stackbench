@@ -23,6 +23,7 @@ from stackbench.tracks.structured.fixtures_data import (
     VERIFIER_20ROW_TABLE,
     format_json_compact,
 )
+from stackbench.transcripts import append_transcript_record, resolve_transcript_path
 
 
 def _extract_json(text: str, *, strict_only: bool = False) -> tuple[bool, Any]:
@@ -946,6 +947,16 @@ STRUCTURED_CASE_SPECS: list[StructuredCaseSpec] = [
 ]
 
 
+FAST_STRUCTURED_CASE_IDS: tuple[str, ...] = (
+    "multi_source_contact_dossier",
+    "dirty_25row_export_audit",
+    "calendar_business_day_dst_matrix",
+    "longform_data_grounded_brief",
+    "synthetic_reso_remark_extraction",
+    "hierarchical_diff_patch_json",
+)
+
+
 @dataclass
 class StructuredTrackCase:
     spec: StructuredCaseSpec
@@ -960,10 +971,23 @@ class StructuredTrackCase:
         return self.spec.description
 
     def run(self, client: OpenAICompatClient, ctx: RunContext) -> CaseResult:
+        system_prompt = "Follow all formatting and precision constraints strictly."
+        t_abs, t_rel = resolve_transcript_path(ctx, self.track, self.case_id)
+        append_transcript_record(
+            t_abs,
+            {
+                "event": "start",
+                "track": self.track,
+                "case_id": self.case_id,
+                "repeat": ctx.repeat,
+                "system_prompt": system_prompt,
+                "user_turns": [self.spec.prompt],
+            },
+        )
         try:
             resp = client.chat(
                 [
-                    {"role": "system", "content": "Follow all formatting and precision constraints strictly."},
+                    {"role": "system", "content": system_prompt},
                     {"role": "user", "content": self.spec.prompt},
                 ],
                 temperature=ctx.temperature,
@@ -971,6 +995,20 @@ class StructuredTrackCase:
                 extra_body=ctx.extra.get("extra_body"),
             )
         except InfraError as exc:
+            err_msg = f"{exc.error_type}: {exc}"
+            append_transcript_record(
+                t_abs,
+                {
+                    "event": "grade",
+                    "track": self.track,
+                    "case_id": self.case_id,
+                    "repeat": ctx.repeat,
+                    "passed": False,
+                    "stop_reason": "infra_error",
+                    "failure_reasons": ["infra_error"],
+                    "error": err_msg,
+                },
+            )
             return CaseResult(
                 track=self.track,
                 track_version=TRACK_VERSIONS["structured"],
@@ -981,10 +1019,40 @@ class StructuredTrackCase:
                 passed=False,
                 score=0.0,
                 steps=0,
-                error=f"{exc.error_type}: {exc}",
+                transcript_path=t_rel,
+                error=err_msg,
             )
 
         passed, reasons = self.spec.grader(resp.content)
+        tel_dict = resp.telemetry.to_dict()
+        append_transcript_record(
+            t_abs,
+            {
+                "event": "step",
+                "track": self.track,
+                "case_id": self.case_id,
+                "repeat": ctx.repeat,
+                "turn": 1,
+                "step": 1,
+                "assistant_text": resp.content,
+                "reasoning": resp.reasoning,
+                "finish_reason": resp.telemetry.finish_reason,
+                "telemetry": tel_dict,
+            },
+        )
+        append_transcript_record(
+            t_abs,
+            {
+                "event": "grade",
+                "track": self.track,
+                "case_id": self.case_id,
+                "repeat": ctx.repeat,
+                "passed": passed,
+                "stop_reason": "completed",
+                "failure_reasons": reasons,
+                "telemetry": tel_dict,
+            },
+        )
         return CaseResult(
             track=self.track,
             track_version=TRACK_VERSIONS["structured"],
@@ -997,10 +1065,14 @@ class StructuredTrackCase:
             checks_passed=1 if passed else 0,
             checks_total=1,
             steps=1,
-            telemetry=resp.telemetry.to_dict(),
+            transcript_path=t_rel,
+            telemetry=tel_dict,
             details={"failure_reasons": reasons},
         )
 
 
-def build_structured_cases() -> list[StructuredTrackCase]:
+def build_structured_cases(*, profile: str = "full") -> list[StructuredTrackCase]:
+    if profile == "fast":
+        fast_set = set(FAST_STRUCTURED_CASE_IDS)
+        return [StructuredTrackCase(spec=spec) for spec in STRUCTURED_CASE_SPECS if spec.case_id in fast_set]
     return [StructuredTrackCase(spec=spec) for spec in STRUCTURED_CASE_SPECS]

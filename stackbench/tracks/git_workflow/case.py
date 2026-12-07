@@ -20,6 +20,7 @@ from stackbench.sandbox import (
 )
 from stackbench.schema import CaseResult
 from stackbench.tracks.git_workflow.generator import RepoRefs, apply_gold_merge, generate_fork_repo
+from stackbench.transcripts import append_transcript_record, resolve_transcript_path
 
 GIT_WORKFLOW_ROOT = Path(__file__).resolve().parent
 HIDDEN_TEST_FILE = GIT_WORKFLOW_ROOT / "tests_hidden" / "test_fork_merge.py"
@@ -215,16 +216,7 @@ class ForkMergeConflictCase:
             ws = Path(tmp_root) / "relaykit"
             refs = generate_fork_repo(ws)
 
-            tdir_raw = ctx.extra.get("transcripts_dir")
-            t_abs: Path | None = None
-            t_rel: str | None = None
-            if tdir_raw:
-                tdir = Path(str(tdir_raw))
-                fname = f"{self.case_id}_r{ctx.repeat}.jsonl"
-                t_abs = tdir / fname
-                if t_abs.exists():
-                    t_abs.unlink()
-                t_rel = f"transcripts/{fname}"
+            t_abs, t_rel = resolve_transcript_path(ctx, self.track, self.case_id)
 
             sandbox_mode = str(ctx.extra.get("sandbox", "auto"))
             sandbox = CodingSandbox(ws, python_executable=sys.executable, sandbox_mode=sandbox_mode)
@@ -270,6 +262,22 @@ class ForkMergeConflictCase:
             checks_all_green = grade.total == 10 and grade.passed == 10 and grade.returncode == 0
             passed_strict = checks_all_green and completed_cleanly
             score = (grade.passed / grade.total) if grade.total else 0.0
+            failed_checks = sorted(k for k, ok in grade.checks.items() if not ok)
+            append_transcript_record(
+                t_abs,
+                {
+                    "event": "grade",
+                    "track": self.track,
+                    "case_id": self.case_id,
+                    "repeat": ctx.repeat,
+                    "passed": passed_strict,
+                    "checks_passed": grade.passed,
+                    "checks_total": grade.total or 10,
+                    "stop_reason": loop_res.stop_reason,
+                    "failure_reasons": failed_checks,
+                    "telemetry": loop_res.telemetry,
+                },
+            )
 
             return CaseResult(
                 track=self.track,

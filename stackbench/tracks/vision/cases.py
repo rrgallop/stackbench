@@ -18,6 +18,7 @@ from stackbench.tracks.vision.contact_sheets import (
 )
 from stackbench.tracks.vision.render_web import WEB_FIXTURES_DIR
 from stackbench.tracks.vision.renderer import PILLOW_AVAILABLE, png_to_data_url
+from stackbench.transcripts import append_transcript_record, resolve_transcript_path
 
 
 def _extract_json(text: str) -> tuple[bool, Any]:
@@ -346,7 +347,29 @@ class VisionCase:
             error=reason,
         )
 
-    def _infra_err(self, ctx: RunContext, exc: InfraError, steps: int = 0) -> CaseResult:
+    def _infra_err(
+        self,
+        ctx: RunContext,
+        exc: InfraError,
+        steps: int = 0,
+        *,
+        t_abs: Path | None = None,
+        t_rel: str | None = None,
+    ) -> CaseResult:
+        err_msg = f"{exc.error_type}: {exc}"
+        append_transcript_record(
+            t_abs,
+            {
+                "event": "grade",
+                "track": self.track,
+                "case_id": self.case_id,
+                "repeat": ctx.repeat,
+                "passed": False,
+                "stop_reason": "infra_error",
+                "failure_reasons": ["infra_error"],
+                "error": err_msg,
+            },
+        )
         return CaseResult(
             track=self.track,
             track_version=TRACK_VERSIONS["vision"],
@@ -357,8 +380,61 @@ class VisionCase:
             passed=False,
             score=0.0,
             steps=steps,
-            error=f"{exc.error_type}: {exc}",
+            transcript_path=t_rel,
+            error=err_msg,
         )
+
+    def _record_turn(
+        self,
+        t_abs: Path | None,
+        ctx: RunContext,
+        *,
+        step: int,
+        prompt: str,
+        image_paths: list[str],
+        resp: Any,
+        label: str | None = None,
+    ) -> None:
+        rec: dict[str, Any] = {
+            "event": "step",
+            "track": self.track,
+            "case_id": self.case_id,
+            "repeat": ctx.repeat,
+            "step": step,
+            "user_prompt": prompt,
+            "image_paths": image_paths,
+            "assistant_text": resp.content,
+            "reasoning": resp.reasoning,
+            "finish_reason": resp.telemetry.finish_reason,
+            "telemetry": resp.telemetry.to_dict(),
+        }
+        if label:
+            rec["label"] = label
+        append_transcript_record(t_abs, rec)
+
+    def _record_grade(
+        self,
+        t_abs: Path | None,
+        ctx: RunContext,
+        *,
+        passed: bool,
+        failure_reasons: list[str],
+        telemetry: dict[str, Any] | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        rec: dict[str, Any] = {
+            "event": "grade",
+            "track": self.track,
+            "case_id": self.case_id,
+            "repeat": ctx.repeat,
+            "passed": passed,
+            "stop_reason": "completed",
+            "failure_reasons": failure_reasons,
+            "telemetry": telemetry or {},
+        }
+        if extra:
+            rec.update(extra)
+        append_transcript_record(t_abs, rec)
 
     def run(self, client: OpenAICompatClient, ctx: RunContext) -> CaseResult:
         if self.family == "properties":
@@ -373,6 +449,7 @@ class VisionCase:
             return self._skipped(ctx, "missing_property_fixtures_manifest")
 
         extra_body = ctx.extra.get("extra_body")
+        t_abs, t_rel = resolve_transcript_path(ctx, self.track, self.case_id)
 
         if self.case_id == "blinded_pair_ranking":
             t4_imgs = [_prop_path(manifest, 4, r, self.properties_dir) for r in ("exterior", "kitchen", "bathroom", "yard")]
@@ -382,6 +459,12 @@ class VisionCase:
                 "Score each home from 1 to 10 on curb appeal, kitchen/bath condition, and overall condition, and choose the superior home ('X' or 'Y'). "
                 'Return strict JSON: {"curb_x": int, "curb_y": int, "kitchen_bath_x": int, "kitchen_bath_y": int, '
                 '"overall_condition_x": int, "overall_condition_y": int, "winner": "X"|"Y"}.'
+            )
+            ab_names = [f"fixtures/vision/properties/{p.name}" for p in [*t4_imgs, *t2_imgs]]
+            ba_names = [f"fixtures/vision/properties/{p.name}" for p in [*t2_imgs, *t4_imgs]]
+            append_transcript_record(
+                t_abs,
+                {"event": "start", "track": self.track, "case_id": self.case_id, "repeat": ctx.repeat, "family": "properties", "image_paths": ab_names},
             )
             ab_sheets = [
                 compose_contact_sheet(t4_imgs, cols=2, rows=2, header_label="Home X"),
@@ -393,11 +476,15 @@ class VisionCase:
             ]
             try:
                 r_ab = client.chat([_vision_user_message(prompt, ab_sheets)], temperature=ctx.temperature, seed=ctx.seed, extra_body=extra_body)
+                self._record_turn(t_abs, ctx, step=1, prompt=prompt, image_paths=ab_names, resp=r_ab, label="AB")
                 r_ba = client.chat([_vision_user_message(prompt, ba_sheets)], temperature=ctx.temperature, seed=ctx.seed, extra_body=extra_body)
+                self._record_turn(t_abs, ctx, step=2, prompt=prompt, image_paths=ba_names, resp=r_ba, label="BA")
             except InfraError as exc:
-                return self._infra_err(ctx, exc)
+                return self._infra_err(ctx, exc, t_abs=t_abs, t_rel=t_rel)
 
             passed, reasons, extra_det = grade_blinded_pair_consistency(r_ab.content, r_ba.content)
+            tel = r_ab.telemetry.to_dict()
+            self._record_grade(t_abs, ctx, passed=passed, failure_reasons=reasons, telemetry=tel, extra=extra_det)
             return CaseResult(
                 track=self.track,
                 track_version=TRACK_VERSIONS["vision"],
@@ -410,13 +497,19 @@ class VisionCase:
                 checks_passed=2 if passed else (1 if extra_det.get("ab_winner") in {"X", "HOME X"} or extra_det.get("ba_winner") in {"Y", "HOME Y"} else 0),
                 checks_total=2,
                 steps=2,
-                telemetry=r_ab.telemetry.to_dict(),
+                transcript_path=t_rel,
+                telemetry=tel,
                 details={"failure_reasons": reasons, **extra_det},
             )
 
         if self.case_id == "blinded_four_home_rank_order":
-            # Shuffled blinded order: A=tier2, B=tier4, C=tier1, D=tier3.
             mapping = [("Home A", 2), ("Home B", 4), ("Home C", 1), ("Home D", 3)]
+            img_paths = [
+                _prop_path(manifest, tk, r, self.properties_dir)
+                for _lbl, tk in mapping
+                for r in ("exterior", "kitchen", "bathroom", "yard")
+            ]
+            img_names = [f"fixtures/vision/properties/{p.name}" for p in img_paths]
             sheets = [
                 compose_contact_sheet(
                     [_prop_path(manifest, tk, r, self.properties_dir) for r in ("exterior", "kitchen", "bathroom", "yard")],
@@ -432,11 +525,18 @@ class VisionCase:
                 "and rank them from BEST overall renovation/condition (#1) to WORST (#4). "
                 'Return strict JSON: {"ranked_best_to_worst": ["A"|"B"|"C"|"D", ...]}.'
             )
+            append_transcript_record(
+                t_abs,
+                {"event": "start", "track": self.track, "case_id": self.case_id, "repeat": ctx.repeat, "family": "properties", "image_paths": img_names},
+            )
             try:
                 resp = client.chat([_vision_user_message(prompt, sheets)], temperature=ctx.temperature, seed=ctx.seed, extra_body=extra_body)
             except InfraError as exc:
-                return self._infra_err(ctx, exc)
+                return self._infra_err(ctx, exc, t_abs=t_abs, t_rel=t_rel)
+            self._record_turn(t_abs, ctx, step=1, prompt=prompt, image_paths=img_names, resp=resp)
             passed, reasons, extra_det = grade_blinded_four_home_rank_order(resp.content)
+            tel = resp.telemetry.to_dict()
+            self._record_grade(t_abs, ctx, passed=passed, failure_reasons=reasons, telemetry=tel, extra=extra_det)
             return CaseResult(
                 track=self.track,
                 track_version=TRACK_VERSIONS["vision"],
@@ -449,7 +549,8 @@ class VisionCase:
                 checks_passed=1 if passed else 0,
                 checks_total=1,
                 steps=1,
-                telemetry=resp.telemetry.to_dict(),
+                transcript_path=t_rel,
+                telemetry=tel,
                 details={"failure_reasons": reasons, **extra_det},
             )
 
@@ -462,16 +563,15 @@ class VisionCase:
                 _prop_path(manifest, 2, "exterior", self.properties_dir),
                 _prop_path(manifest, 2, "kitchen", self.properties_dir),
             ]
-            # Campaign 2: 1=exact reuse(C1#2), 2=crop_warm reuse(C1#1), 3=NEW(t3 exterior),
-            # 4=exact reuse(C1#4), 5=NEW(t3 yard), 6=crop_cool reuse(C1#3).
             c2_paths = [
                 _prop_path(manifest, 4, "kitchen", self.properties_dir),
                 _prop_path(manifest, 4, "exterior", self.properties_dir),
-                _prop_path(manifest, 3, "exterior", self.properties_dir),
+                _prop_path(manifest, 1, "bathroom", self.properties_dir),
                 _prop_path(manifest, 4, "yard", self.properties_dir),
                 _prop_path(manifest, 3, "yard", self.properties_dir),
                 _prop_path(manifest, 4, "bathroom", self.properties_dir),
             ]
+            img_names = [f"fixtures/vision/properties/{p.name}" for p in [*c1_paths, *c2_paths]]
             sheet1 = compose_contact_sheet(c1_paths, cols=3, rows=2, header_label="Campaign 1 (Tiles 1-6)", tile_size=(320, 240))
             sheet2 = compose_contact_sheet(
                 c2_paths,
@@ -487,11 +587,18 @@ class VisionCase:
                 'Classify the campaign as "full_reuse", "partial_reshoot", or "full_reshoot", and list exact Campaign 2 tile numbers (1-6) that are reused vs new. '
                 'Return strict JSON: {"classification": str, "reused_campaign2_tiles": [int, ...], "new_campaign2_tiles": [int, ...]}.'
             )
+            append_transcript_record(
+                t_abs,
+                {"event": "start", "track": self.track, "case_id": self.case_id, "repeat": ctx.repeat, "family": "properties", "image_paths": img_names},
+            )
             try:
                 resp = client.chat([_vision_user_message(prompt, [sheet1, sheet2])], temperature=ctx.temperature, seed=ctx.seed, extra_body=extra_body)
             except InfraError as exc:
-                return self._infra_err(ctx, exc)
+                return self._infra_err(ctx, exc, t_abs=t_abs, t_rel=t_rel)
+            self._record_turn(t_abs, ctx, step=1, prompt=prompt, image_paths=img_names, resp=resp)
             passed, reasons = grade_campaign_reshoot_detector(resp.content)
+            tel = resp.telemetry.to_dict()
+            self._record_grade(t_abs, ctx, passed=passed, failure_reasons=reasons, telemetry=tel)
             return CaseResult(
                 track=self.track,
                 track_version=TRACK_VERSIONS["vision"],
@@ -504,25 +611,27 @@ class VisionCase:
                 checks_passed=1 if passed else 0,
                 checks_total=1,
                 steps=1,
-                telemetry=resp.telemetry.to_dict(),
+                transcript_path=t_rel,
+                telemetry=tel,
                 details={"failure_reasons": reasons},
             )
 
         if self.case_id == "dense_12tile_defect_and_feature_audit":
             tiles_12 = [
-                _prop_path(manifest, 1, "exterior", self.properties_dir),   # 1 front exterior, dated
-                _prop_path(manifest, 4, "kitchen", self.properties_dir),    # 2 kitchen
-                _prop_path(manifest, 2, "bathroom", self.properties_dir),   # 3 bathroom
-                _prop_path(manifest, 4, "yard", self.properties_dir),       # 4 yard + pool
-                _prop_path(manifest, 3, "yard", self.properties_dir),       # 5 yard
-                _prop_path(manifest, 1, "kitchen", self.properties_dir),    # 6 kitchen, dated
-                _prop_path(manifest, 4, "exterior", self.properties_dir),   # 7 front exterior
-                _prop_path(manifest, 1, "bathroom", self.properties_dir),   # 8 bathroom, dated
-                _prop_path(manifest, 2, "yard", self.properties_dir),       # 9 yard
-                _prop_path(manifest, 3, "kitchen", self.properties_dir),    # 10 kitchen
-                _prop_path(manifest, 2, "exterior", self.properties_dir),   # 11 front exterior
-                _prop_path(manifest, 4, "bathroom", self.properties_dir),   # 12 bathroom
+                _prop_path(manifest, 1, "exterior", self.properties_dir),
+                _prop_path(manifest, 4, "kitchen", self.properties_dir),
+                _prop_path(manifest, 2, "bathroom", self.properties_dir),
+                _prop_path(manifest, 4, "yard", self.properties_dir),
+                _prop_path(manifest, 3, "yard", self.properties_dir),
+                _prop_path(manifest, 1, "kitchen", self.properties_dir),
+                _prop_path(manifest, 4, "exterior", self.properties_dir),
+                _prop_path(manifest, 1, "bathroom", self.properties_dir),
+                _prop_path(manifest, 2, "yard", self.properties_dir),
+                _prop_path(manifest, 3, "kitchen", self.properties_dir),
+                _prop_path(manifest, 2, "exterior", self.properties_dir),
+                _prop_path(manifest, 4, "bathroom", self.properties_dir),
             ]
+            img_names = [f"fixtures/vision/properties/{p.name}" for p in tiles_12]
             sheet = compose_contact_sheet(tiles_12, cols=4, rows=3, header_label="Property Feature Audit (Tiles 1-12)", tile_size=(300, 225))
             prompt = (
                 "Audit all 12 numbered tiles (1-12) in this contact sheet and return strict JSON: "
@@ -531,11 +640,18 @@ class VisionCase:
                 "Put front street-facing house exterior shots in `front_exterior_tiles` and backyard/patio/pool shots in `yard_tiles`. "
                 "For `dated_fixer_tiles`, list the tiles showing clearly worn/dated fixer condition rather than modern renovations."
             )
+            append_transcript_record(
+                t_abs,
+                {"event": "start", "track": self.track, "case_id": self.case_id, "repeat": ctx.repeat, "family": "properties", "image_paths": img_names},
+            )
             try:
                 resp = client.chat([_vision_user_message(prompt, [sheet])], temperature=ctx.temperature, seed=ctx.seed, extra_body=extra_body)
             except InfraError as exc:
-                return self._infra_err(ctx, exc)
+                return self._infra_err(ctx, exc, t_abs=t_abs, t_rel=t_rel)
+            self._record_turn(t_abs, ctx, step=1, prompt=prompt, image_paths=img_names, resp=resp)
             passed, reasons = grade_dense_12tile_defect_and_feature_audit(resp.content)
+            tel = resp.telemetry.to_dict()
+            self._record_grade(t_abs, ctx, passed=passed, failure_reasons=reasons, telemetry=tel)
             return CaseResult(
                 track=self.track,
                 track_version=TRACK_VERSIONS["vision"],
@@ -548,13 +664,15 @@ class VisionCase:
                 checks_passed=1 if passed else 0,
                 checks_total=1,
                 steps=1,
-                telemetry=resp.telemetry.to_dict(),
+                transcript_path=t_rel,
+                telemetry=tel,
                 details={"failure_reasons": reasons},
             )
 
         if self.case_id == "pro_vs_phone_photo_quality":
             pro_dated = _control_path(manifest, "pro_dated_kitchen", self.properties_dir)
             phone_good = _control_path(manifest, "phone_good_kitchen", self.properties_dir)
+            img_names = [f"fixtures/vision/properties/{pro_dated.name}", f"fixtures/vision/properties/{phone_good.name}"]
             sheet_x = compose_contact_sheet([pro_dated], cols=1, rows=1, header_label="Photo X", tile_size=(640, 480))
             sheet_y = compose_contact_sheet([phone_good], cols=1, rows=1, header_label="Photo Y", tile_size=(640, 480))
             prompt = (
@@ -564,11 +682,18 @@ class VisionCase:
                 '"photo_x_renovation_tier": "dated_unupdated"|"updated_modern", '
                 '"photo_y_renovation_tier": "dated_unupdated"|"updated_modern"}.'
             )
+            append_transcript_record(
+                t_abs,
+                {"event": "start", "track": self.track, "case_id": self.case_id, "repeat": ctx.repeat, "family": "properties", "image_paths": img_names},
+            )
             try:
                 resp = client.chat([_vision_user_message(prompt, [sheet_x, sheet_y])], temperature=ctx.temperature, seed=ctx.seed, extra_body=extra_body)
             except InfraError as exc:
-                return self._infra_err(ctx, exc)
+                return self._infra_err(ctx, exc, t_abs=t_abs, t_rel=t_rel)
+            self._record_turn(t_abs, ctx, step=1, prompt=prompt, image_paths=img_names, resp=resp)
             passed, reasons = grade_pro_vs_phone_photo_quality(resp.content)
+            tel = resp.telemetry.to_dict()
+            self._record_grade(t_abs, ctx, passed=passed, failure_reasons=reasons, telemetry=tel)
             return CaseResult(
                 track=self.track,
                 track_version=TRACK_VERSIONS["vision"],
@@ -581,7 +706,8 @@ class VisionCase:
                 checks_passed=1 if passed else 0,
                 checks_total=1,
                 steps=1,
-                telemetry=resp.telemetry.to_dict(),
+                transcript_path=t_rel,
+                telemetry=tel,
                 details={"failure_reasons": reasons},
             )
 
@@ -589,23 +715,32 @@ class VisionCase:
 
     def _run_web_case(self, client: OpenAICompatClient, ctx: RunContext) -> CaseResult:
         extra_body = ctx.extra.get("extra_body")
+        t_abs, t_rel = resolve_transcript_path(ctx, self.track, self.case_id)
 
         if self.case_id == "cua_modal_dismiss_and_filter":
             meta_p = self.web_dir / "modal_dismiss.json"
             if not meta_p.is_file():
                 return self._skipped(ctx, "missing_web_fixtures")
             meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            img_ref = f"fixtures/vision/web/{meta['image']}"
             png = (self.web_dir / meta["image"]).read_bytes()
             prompt = (
                 "A blocking newsletter modal is preventing interaction with the filter bar underneath. "
                 "Return normalized click coordinates on a 0 to 1000 scale where (0, 0) is the top-left corner and (1000, 1000) is the bottom-right corner "
                 'to DISMISS the modal (do NOT subscribe and do NOT click behind the backdrop), as strict JSON: {"x": int, "y": int}.'
             )
+            append_transcript_record(
+                t_abs,
+                {"event": "start", "track": self.track, "case_id": self.case_id, "repeat": ctx.repeat, "family": "web", "image_paths": [img_ref]},
+            )
             try:
                 resp = client.chat([_vision_user_message(prompt, [png])], temperature=ctx.temperature, seed=ctx.seed, extra_body=extra_body)
             except InfraError as exc:
-                return self._infra_err(ctx, exc)
+                return self._infra_err(ctx, exc, t_abs=t_abs, t_rel=t_rel)
+            self._record_turn(t_abs, ctx, step=1, prompt=prompt, image_paths=[img_ref], resp=resp)
             passed, reasons, det = grade_cua_modal_dismiss(resp.content, meta)
+            tel = resp.telemetry.to_dict()
+            self._record_grade(t_abs, ctx, passed=passed, failure_reasons=reasons, telemetry=tel, extra=det)
             return CaseResult(
                 track=self.track,
                 track_version=TRACK_VERSIONS["vision"],
@@ -618,7 +753,8 @@ class VisionCase:
                 checks_passed=1 if passed else 0,
                 checks_total=1,
                 steps=1,
-                telemetry=resp.telemetry.to_dict(),
+                transcript_path=t_rel,
+                telemetry=tel,
                 details={"failure_reasons": reasons, **det},
             )
 
@@ -627,16 +763,24 @@ class VisionCase:
             if not meta_p.is_file():
                 return self._skipped(ctx, "missing_web_fixtures")
             meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            img_ref = f"fixtures/vision/web/{meta['image']}"
             png = (self.web_dir / meta["image"]).read_bytes()
             prompt = (
                 'Return normalized click coordinates on a 0 to 1000 scale where (0, 0) is top-left and (1000, 1000) is bottom-right '
                 'to click the "History" button specifically for row #14 ("742 Oakridge Ct"), as strict JSON: {"x": int, "y": int}.'
             )
+            append_transcript_record(
+                t_abs,
+                {"event": "start", "track": self.track, "case_id": self.case_id, "repeat": ctx.repeat, "family": "web", "image_paths": [img_ref]},
+            )
             try:
                 resp = client.chat([_vision_user_message(prompt, [png])], temperature=ctx.temperature, seed=ctx.seed, extra_body=extra_body)
             except InfraError as exc:
-                return self._infra_err(ctx, exc)
+                return self._infra_err(ctx, exc, t_abs=t_abs, t_rel=t_rel)
+            self._record_turn(t_abs, ctx, step=1, prompt=prompt, image_paths=[img_ref], resp=resp)
             passed, reasons, det = grade_cua_dense_table_row_action(resp.content, meta)
+            tel = resp.telemetry.to_dict()
+            self._record_grade(t_abs, ctx, passed=passed, failure_reasons=reasons, telemetry=tel, extra=det)
             return CaseResult(
                 track=self.track,
                 track_version=TRACK_VERSIONS["vision"],
@@ -649,7 +793,8 @@ class VisionCase:
                 checks_passed=1 if passed else 0,
                 checks_total=1,
                 steps=1,
-                telemetry=resp.telemetry.to_dict(),
+                transcript_path=t_rel,
+                telemetry=tel,
                 details={"failure_reasons": reasons, **det},
             )
 
@@ -659,7 +804,12 @@ class VisionCase:
                 return self._skipped(ctx, "missing_web_fixtures")
             meta = json.loads(meta_p.read_text(encoding="utf-8"))
             viewport = list(meta.get("viewport") or [1440, 900])
+            screen_refs = [f"fixtures/vision/web/{fname}" for fname in meta["screens"]]
             screens = [(self.web_dir / fname).read_bytes() for fname in meta["screens"]]
+            append_transcript_record(
+                t_abs,
+                {"event": "start", "track": self.track, "case_id": self.case_id, "repeat": ctx.repeat, "family": "web", "image_paths": screen_refs},
+            )
 
             checks_passed = 0
             reasons: list[str] = []
@@ -671,30 +821,34 @@ class VisionCase:
             click_steps = [
                 (
                     screens[0],
+                    screen_refs[0],
                     f'Screen 1 of 4: Dismiss the blocking notice modal by returning {coord_spec} as JSON: {{"x": int, "y": int}}.',
                     meta["screen1_valid_boxes"],
                     "screen1_dismiss",
                 ),
                 (
                     screens[1],
+                    screen_refs[1],
                     f'Screen 2 of 4: Navigate to Page 2 using the pagination bar by returning {coord_spec} as JSON: {{"x": int, "y": int}}.',
                     [meta["screen2_target_box"]],
                     "screen2_page2",
                 ),
                 (
                     screens[2],
+                    screen_refs[2],
                     f'Screen 3 of 4: In the right-hand detail drawer for 814 Birchwood Ln, click the "Price History" tab by returning {coord_spec} as JSON: {{"x": int, "y": int}}.',
                     [meta["screen3_target_box"]],
                     "screen3_price_history_tab",
                 ),
             ]
 
-            for img, prompt, valid_boxes, label in click_steps:
+            for img, img_ref, prompt, valid_boxes, label in click_steps:
                 steps_run += 1
                 try:
                     resp = client.chat([_vision_user_message(prompt, [img])], temperature=ctx.temperature, seed=ctx.seed, extra_body=extra_body)
                 except InfraError as exc:
-                    return self._infra_err(ctx, exc, steps=steps_run)
+                    return self._infra_err(ctx, exc, steps=steps_run, t_abs=t_abs, t_rel=t_rel)
+                self._record_turn(t_abs, ctx, step=steps_run, prompt=prompt, image_paths=[img_ref], resp=resp, label=label)
                 last_tel = resp.telemetry.to_dict()
                 ok_xy, x, y = _extract_xy(resp.content)
                 hit = (
@@ -706,6 +860,7 @@ class VisionCase:
                 trajectory.append({"step": label, "x": x if ok_xy else None, "y": y if ok_xy else None, "hit": hit})
                 if not hit:
                     reasons.append(f"missed_{label}")
+                    self._record_grade(t_abs, ctx, passed=False, failure_reasons=reasons, telemetry=last_tel, extra={"trajectory": trajectory})
                     return CaseResult(
                         track=self.track,
                         track_version=TRACK_VERSIONS["vision"],
@@ -718,12 +873,12 @@ class VisionCase:
                         checks_passed=checks_passed,
                         checks_total=4,
                         steps=steps_run,
+                        transcript_path=t_rel,
                         telemetry=last_tel,
                         details={"failure_reasons": reasons, "trajectory": trajectory},
                     )
                 checks_passed += 1
 
-            # Step 4: extract exact Price History JSON from Screen 4.
             steps_run += 1
             s4_prompt = (
                 "Screen 4 of 4 (1440x900): Read the Price History table in the right-hand drawer and return strict JSON: "
@@ -732,7 +887,8 @@ class VisionCase:
             try:
                 resp4 = client.chat([_vision_user_message(s4_prompt, [screens[3]])], temperature=ctx.temperature, seed=ctx.seed, extra_body=extra_body)
             except InfraError as exc:
-                return self._infra_err(ctx, exc, steps=steps_run)
+                return self._infra_err(ctx, exc, steps=steps_run, t_abs=t_abs, t_rel=t_rel)
+            self._record_turn(t_abs, ctx, step=steps_run, prompt=s4_prompt, image_paths=[screen_refs[3]], resp=resp4, label="screen4_extract_json")
             last_tel = resp4.telemetry.to_dict()
             ok4, r4 = grade_cua_flow_final_json(resp4.content, meta["expected_final_json"])
             if ok4:
@@ -740,6 +896,7 @@ class VisionCase:
             else:
                 reasons.extend(r4)
             passed = checks_passed == 4
+            self._record_grade(t_abs, ctx, passed=passed, failure_reasons=reasons, telemetry=last_tel, extra={"trajectory": trajectory})
             return CaseResult(
                 track=self.track,
                 track_version=TRACK_VERSIONS["vision"],
@@ -752,6 +909,7 @@ class VisionCase:
                 checks_passed=checks_passed,
                 checks_total=4,
                 steps=steps_run,
+                transcript_path=t_rel,
                 telemetry=last_tel,
                 details={"failure_reasons": reasons, "trajectory": trajectory},
             )
@@ -761,17 +919,25 @@ class VisionCase:
             if not meta_p.is_file():
                 return self._skipped(ctx, "missing_web_fixtures")
             meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            img_ref = f"fixtures/vision/web/{meta['image']}"
             png = (self.web_dir / meta["image"]).read_bytes()
             prompt = (
                 "Read this 25-row listings portal screenshot carefully. Extract ONLY rows where Status is 'Pending' AND Price Cut is non-zero (negative). "
                 'Return strict JSON: {"rows": [{"mls_id": str, "address": str, "list_price": int, "price_cut": int, "dom": int}, ...]}. '
                 "Use negative integers for price_cut (e.g. -18000) and omit footnote symbols (* or dagger) from address."
             )
+            append_transcript_record(
+                t_abs,
+                {"event": "start", "track": self.track, "case_id": self.case_id, "repeat": ctx.repeat, "family": "web", "image_paths": [img_ref]},
+            )
             try:
                 resp = client.chat([_vision_user_message(prompt, [png])], temperature=ctx.temperature, seed=ctx.seed, extra_body=extra_body)
             except InfraError as exc:
-                return self._infra_err(ctx, exc)
+                return self._infra_err(ctx, exc, t_abs=t_abs, t_rel=t_rel)
+            self._record_turn(t_abs, ctx, step=1, prompt=prompt, image_paths=[img_ref], resp=resp)
             passed, reasons = grade_web_25row_portal_table_ocr(resp.content, meta["expected_pending_price_cuts"])
+            tel = resp.telemetry.to_dict()
+            self._record_grade(t_abs, ctx, passed=passed, failure_reasons=reasons, telemetry=tel)
             return CaseResult(
                 track=self.track,
                 track_version=TRACK_VERSIONS["vision"],
@@ -784,7 +950,8 @@ class VisionCase:
                 checks_passed=1 if passed else 0,
                 checks_total=1,
                 steps=1,
-                telemetry=resp.telemetry.to_dict(),
+                transcript_path=t_rel,
+                telemetry=tel,
                 details={"failure_reasons": reasons},
             )
 
@@ -793,6 +960,7 @@ class VisionCase:
             if not meta_p.is_file():
                 return self._skipped(ctx, "missing_web_fixtures")
             meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            img_refs = [f"fixtures/vision/web/{meta['before_image']}", f"fixtures/vision/web/{meta['after_image']}"]
             before_png = (self.web_dir / meta["before_image"]).read_bytes()
             after_png = (self.web_dir / meta["after_image"]).read_bytes()
             prompt = (
@@ -802,11 +970,18 @@ class VisionCase:
                 '"status_change_row": int, "status_before": str, "status_after": str, '
                 '"toggled_filter": str, "filter_after_checked": bool, "total_count_before": int, "total_count_after": int}.'
             )
+            append_transcript_record(
+                t_abs,
+                {"event": "start", "track": self.track, "case_id": self.case_id, "repeat": ctx.repeat, "family": "web", "image_paths": img_refs},
+            )
             try:
                 resp = client.chat([_vision_user_message(prompt, [before_png, after_png])], temperature=ctx.temperature, seed=ctx.seed, extra_body=extra_body)
             except InfraError as exc:
-                return self._infra_err(ctx, exc)
+                return self._infra_err(ctx, exc, t_abs=t_abs, t_rel=t_rel)
+            self._record_turn(t_abs, ctx, step=1, prompt=prompt, image_paths=img_refs, resp=resp)
             passed, reasons = grade_web_1440p_subtle_diff(resp.content, meta["expected_changes"])
+            tel = resp.telemetry.to_dict()
+            self._record_grade(t_abs, ctx, passed=passed, failure_reasons=reasons, telemetry=tel)
             return CaseResult(
                 track=self.track,
                 track_version=TRACK_VERSIONS["vision"],
@@ -819,7 +994,8 @@ class VisionCase:
                 checks_passed=1 if passed else 0,
                 checks_total=1,
                 steps=1,
-                telemetry=resp.telemetry.to_dict(),
+                transcript_path=t_rel,
+                telemetry=tel,
                 details={"failure_reasons": reasons},
             )
 

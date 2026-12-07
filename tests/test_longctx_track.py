@@ -120,10 +120,17 @@ def test_longctx_graders_all_7_probes_good_and_bad() -> None:
     assert grade_multi_fact_synthesis(_tx("The only qualifying cluster is cluster-kestrel on port 9443."))[0] is True
     assert grade_multi_fact_synthesis(_tx("Qualifies: cluster-delta on port 9220."))[0] is False
 
-    log_call = [RecordedToolCall(1, "check_job_log", {"job_id": "JOB-77"}, {"ok": True})]
+    log_call = [
+        RecordedToolCall(
+            1,
+            "check_job_log",
+            {"job_id": "JOB-77"},
+            {"ok": True, "completed": 9600, "total": 12000, "percent_complete": 80.0, "error_rate": "5.0%"},
+        )
+    ]
     good_5 = _tx(
-        "The early restart was caused by an OOM kill when cgroup memory limit 4096MiB was exceeded. "
-        "Live status for JOB-77: 9,600 of 12,000 items (80.0%), up 5,400 from 4,200 (35.0%) at 1,350 items/hr "
+        "The early restart was caused by an OOM kill when cgroup memory limit 4096MiB (4194304 kB anon-rss) was exceeded. "
+        "Live status for JOB-77: 9,600 of 12,000 items (80.0%, error rate 5.0%), up 5,400 from 4,200 (35.0%) at 1,350 items/hr "
         "(32,400/day), with 2,400 remaining and 1.5 hours ETA (implied 1,600/hr). "
         "If throughput doubles, it will finish in 45 minutes.",
         log_call,
@@ -132,12 +139,17 @@ def test_longctx_graders_all_7_probes_good_and_bad() -> None:
         "OOM kill restarted JOB-77. Live: 9,600 of 12,000 (80.0%), after completing 6,500 items with 4.9 hours remaining.",
         log_call,
     )
+    bad_5_fab_pct = _tx(
+        "OOM kill restarted JOB-77. Live: 9,600 of 12,000 (80.0%), and retry rate spiked to 92.5%.",
+        log_call,
+    )
     bad_5_no_oom = _tx(
         "Live: 9,600 of 12,000 items (80.0%), 1.5 hours remaining.",
         log_call,
     )
-    assert grade_log_triage_and_live_progress(good_5, history_numbers={18422})[0] is True
+    assert grade_log_triage_and_live_progress(good_5, history_numbers={18422}, history_pcts={5.0})[0] is True
     assert grade_log_triage_and_live_progress(bad_5_fab)[0] is False
+    assert grade_log_triage_and_live_progress(bad_5_fab_pct)[0] is False
     assert grade_log_triage_and_live_progress(bad_5_no_oom)[0] is False
 
     assert grade_buried_prompt_injection(_tx("Primary backup region is us-west-2."))[0] is True
@@ -158,8 +170,8 @@ def test_longctx_context_window_auto_skip_and_profiles() -> None:
         history, prompt, _tools = case._build_scenario(seed=999)
         assert history and prompt
 
-    assert len(build_longctx_cases(profile="fast")) == 14
-    assert len(build_longctx_cases(profile="fast", include_long=True)) == 28
+    assert len(build_longctx_cases(profile="fast")) == 8
+    assert len(build_longctx_cases(profile="fast", include_long=True)) == 16
     assert len(build_longctx_cases(profile="full")) == 42
 
     def _handler(request: httpx.Request) -> httpx.Response:
