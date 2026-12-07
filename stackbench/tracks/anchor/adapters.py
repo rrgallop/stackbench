@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -812,6 +813,7 @@ class AiderPolyglotAnchorCase:
             },
         )
 
+        t0 = time.perf_counter()
         outcomes: list[PolyglotExerciseOutcome] = []
         per_lang: dict[str, dict[str, int]] = {}
         ttfts: list[float] = []
@@ -938,6 +940,7 @@ class AiderPolyglotAnchorCase:
             telemetry={
                 "ttft_s": statistics.median(ttfts) if ttfts else None,
                 "decode_tok_s": statistics.median(decode_rates) if decode_rates else None,
+                "total_s": round(time.perf_counter() - t0, 3),
                 "prompt_tokens": total_prompt,
                 "completion_tokens": total_comp,
                 "reasoning_tokens": total_reason,
@@ -1172,6 +1175,7 @@ class SweBenchVerifiedAnchorCase:
             )
 
         t_abs, t_rel = resolve_transcript_path(ctx, self.track, self.case_id)
+        t0 = time.perf_counter()
         with tempfile.TemporaryDirectory(prefix="swebench_run_") as tmp_root:
             tmp = Path(tmp_root)
             preds_path = tmp / "predictions.jsonl"
@@ -1302,6 +1306,7 @@ class SweBenchVerifiedAnchorCase:
                 telemetry={
                     "ttft_s": statistics.median(ttfts) if ttfts else None,
                     "decode_tok_s": statistics.median(decode_rates) if decode_rates else None,
+                    "total_s": round(time.perf_counter() - t0, 3),
                     "prompt_tokens": total_prompt,
                     "completion_tokens": total_comp,
                     "reasoning_tokens": total_reason,

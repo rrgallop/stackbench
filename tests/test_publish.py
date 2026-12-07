@@ -66,6 +66,9 @@ def _write_fake_run(run_dir: Path, run_id: str, model: str, passed_count: int) -
                 "cold_prefill_tok_s": 16384.0,
                 "warm_ttft_s": 0.1,
                 "cache_speedup": 5.0,
+                "depth_decode_tok_s": 74.5,
+                "depth_decode_tokens": 256,
+                "depth_decode_ttft_s": 0.12,
             },
         }
     )
@@ -100,6 +103,10 @@ def test_publish_bundle_and_cli(tmp_path: Path, capsys) -> None:
     assert "model-a" in bundle["markdown"]
     assert len(bundle["charts"]["runs"]) == 2
     assert bundle["charts"]["runs"][0]["perf"]["prefill"][0]["cache_speedup"] == 5.0
+    assert bundle["charts"]["runs"][0]["perf"]["prefill"][0]["depth_decode_tok_s"] == 74.5
+    assert bundle["charts"]["runs"][0]["perf"]["prefill"][0]["depth_decode_tokens"] == 256
+    assert "Perf by Context Depth" in bundle["markdown"]
+    assert "74.5" in bundle["markdown"]
 
     rows = list(csv.DictReader(io.StringIO(bundle["csv"])))
     assert any(r["track"] == "overall" and r["model"] == "model-a" for r in rows)

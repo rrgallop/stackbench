@@ -150,6 +150,17 @@ class PrefillCurveCase:
                 "content": f"{prefix}\nFinal instruction: reply with the single word READY.",
             },
         ]
+        decode_instruction = (
+            "Final instruction: write a detailed technical summary of the preceding log records, "
+            "covering key components, regions, latency patterns, queue depths, and event types."
+        )
+        decode_messages = [
+            {"role": "system", "content": "Follow the final instruction briefly."},
+            {
+                "role": "user",
+                "content": f"{prefix}\n{decode_instruction}",
+            },
+        ]
 
         t_abs, t_rel = resolve_transcript_path(ctx, self.track, self.case_id)
         append_transcript_record(
@@ -165,6 +176,7 @@ class PrefillCurveCase:
                 "user_turns": [
                     f"[prefill prefix ~{self.target_tokens} tok, chars={len(prefix)}] Final instruction: reply with the single word OK.",
                     f"[prefill prefix ~{self.target_tokens} tok, chars={len(prefix)}] Final instruction: reply with the single word READY.",
+                    f"[prefill prefix ~{self.target_tokens} tok, chars={len(prefix)}] {decode_instruction}",
                 ],
             },
         )
@@ -180,6 +192,13 @@ class PrefillCurveCase:
                 warm_messages,
                 temperature=0.0,
                 max_tokens=16,
+                seed=ctx.seed,
+                extra_body=extra_body,
+            )
+            decode_resp = client.chat(
+                decode_messages,
+                temperature=0.0,
+                max_tokens=256,
                 seed=ctx.seed,
                 extra_body=extra_body,
             )
@@ -220,7 +239,10 @@ class PrefillCurveCase:
             else None
         )
 
-        for idx, (phase, resp) in enumerate((("cold", cold_resp), ("warm", warm_resp)), start=1):
+        for idx, (phase, resp) in enumerate(
+            (("cold", cold_resp), ("warm", warm_resp), ("decode", decode_resp)),
+            start=1,
+        ):
             append_transcript_record(
                 t_abs,
                 {
@@ -245,6 +267,9 @@ class PrefillCurveCase:
             "warm_ttft_s": warm_ttft,
             "warm_prefill_tok_s": warm_resp.telemetry.prefill_tok_s,
             "cache_speedup": cache_speedup,
+            "depth_decode_tok_s": decode_resp.telemetry.decode_tok_s,
+            "depth_decode_tokens": decode_resp.telemetry.completion_tokens,
+            "depth_decode_ttft_s": decode_resp.telemetry.ttft_s,
             "usage_estimated": cold_resp.telemetry.usage_estimated,
         }
         append_transcript_record(
@@ -261,6 +286,9 @@ class PrefillCurveCase:
             },
         )
 
+        tel = cold_resp.telemetry.to_dict()
+        if decode_resp.telemetry.decode_tok_s is not None:
+            tel["decode_tok_s"] = decode_resp.telemetry.decode_tok_s
         return CaseResult(
             track=self.track,
             track_version=TRACK_VERSIONS["perf"],
@@ -272,9 +300,9 @@ class PrefillCurveCase:
             score=1.0,
             checks_passed=1,
             checks_total=1,
-            steps=2,
+            steps=3,
             transcript_path=t_rel,
-            telemetry=cold_resp.telemetry.to_dict(),
+            telemetry=tel,
             details=details,
         )
 

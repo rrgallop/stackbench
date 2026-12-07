@@ -28,6 +28,9 @@ def _extract_perf_series(records: list[dict[str, Any]]) -> dict[str, Any]:
                     "cold_prefill_tok_s": details.get("cold_prefill_tok_s"),
                     "warm_ttft_s": details.get("warm_ttft_s"),
                     "cache_speedup": details.get("cache_speedup"),
+                    "depth_decode_tok_s": details.get("depth_decode_tok_s"),
+                    "depth_decode_tokens": details.get("depth_decode_tokens"),
+                    "depth_decode_ttft_s": details.get("depth_decode_ttft_s"),
                 }
             )
         elif kind == "decode":
@@ -168,6 +171,41 @@ def _render_markdown(entries: list[dict[str, Any]]) -> str:
                     ct = int(g["checks_total"])
                     cells.append(f"{cp}/{ct} ({100.0 * cp / ct:.1f}%)")
             lines.append(f"| {model_lbl} | " + " | ".join(cells) + " |")
+
+    has_prefill = any(bool(entry["perf"].get("prefill")) for entry in entries)
+    if has_prefill:
+        lines.extend(["", "## Perf by Context Depth", ""])
+        lines.append(
+            "| Model | Depth | Actual Tok | Cold TTFT (s) | Cold Prefill tok/s | Warm TTFT (s) | Depth Decode tok/s | Depth Decode Tok |"
+        )
+        lines.append("|---|---|---|---|---|---|---|---|")
+        for entry in entries:
+            model_lbl = _model_label(entry["meta"])
+            for row in entry["perf"].get("prefill") or []:
+                c_ttft = f"{row['cold_ttft_s']:.2f}" if isinstance(row.get("cold_ttft_s"), (int, float)) else "n/a"
+                c_tps = f"{row['cold_prefill_tok_s']:.1f}" if isinstance(row.get("cold_prefill_tok_s"), (int, float)) else "n/a"
+                w_ttft = f"{row['warm_ttft_s']:.2f}" if isinstance(row.get("warm_ttft_s"), (int, float)) else "n/a"
+                d_tps = f"{row['depth_decode_tok_s']:.1f}" if isinstance(row.get("depth_decode_tok_s"), (int, float)) else "n/a"
+                d_tok = str(row["depth_decode_tokens"]) if row.get("depth_decode_tokens") is not None else "n/a"
+                lines.append(
+                    f"| {model_lbl} | {row.get('case_id', 'n/a')} | {row.get('actual_prompt_tokens', 'n/a')} "
+                    f"| {c_ttft} | {c_tps} | {w_ttft} | {d_tps} | {d_tok} |"
+                )
+
+    has_decode = any(bool(entry["perf"].get("decode")) for entry in entries)
+    if has_decode:
+        lines.extend(["", "## Perf Decode Concurrency", ""])
+        lines.append("| Model | Prompt | Concurrency | Median TTFT (s) | Per-Stream tok/s | Aggregate tok/s |")
+        lines.append("|---|---|---|---|---|---|")
+        for entry in entries:
+            model_lbl = _model_label(entry["meta"])
+            for row in entry["perf"].get("decode") or []:
+                m_ttft = f"{row['median_ttft_s']:.2f}" if isinstance(row.get("median_ttft_s"), (int, float)) else "n/a"
+                ps_tps = f"{row['per_stream_median_tok_s']:.1f}" if isinstance(row.get("per_stream_median_tok_s"), (int, float)) else "n/a"
+                agg_tps = f"{row['aggregate_tok_s']:.1f}" if isinstance(row.get("aggregate_tok_s"), (int, float)) else "n/a"
+                lines.append(
+                    f"| {model_lbl} | {row.get('prompt_kind', 'n/a')} | {row.get('concurrency', 'n/a')} | {m_ttft} | {ps_tps} | {agg_tps} |"
+                )
 
     return "\n".join(lines) + "\n"
 

@@ -42,13 +42,15 @@ def test_nonrepeating_prefix_is_deterministic_and_unique_lines() -> None:
     assert len(p1) >= 512 * 4
 
 
-def test_prefill_curve_case_cold_and_warm() -> None:
+def test_prefill_curve_case_cold_and_warm(tmp_path) -> None:
     seen: list[dict[str, Any]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         payload = json.loads(request.content.decode("utf-8"))
         seen.append(payload)
         time.sleep(0.01 if len(seen) == 1 else 0.002)
+        if len(seen) == 3:
+            return _sse_response("Summary " * 64, prompt_tokens=1040, completion_tokens=256)
         return _sse_response("OK", prompt_tokens=1024, completion_tokens=2)
 
     client = OpenAICompatClient(
@@ -56,22 +58,34 @@ def test_prefill_curve_case_cold_and_warm() -> None:
         model="m",
         transport=httpx.MockTransport(handler),
     )
+    tdir = tmp_path / "transcripts"
     case = PrefillCurveCase(target_tokens=1024)
-    res = case.run(client, RunContext(repeat=0, seed=None))
+    res = case.run(client, RunContext(repeat=0, seed=None, extra={"transcripts_dir": str(tdir)}))
 
     assert res.status == "pass"
+    assert res.steps == 3
     assert res.details["actual_prompt_tokens"] == 1024
     assert res.details["cold_ttft_s"] > 0
     assert res.details["warm_ttft_s"] > 0
     assert res.details["cache_speedup"] is not None
-    assert len(seen) == 2
-    assert seen[0]["temperature"] == 0.0
-    assert seen[0]["max_tokens"] == 16
-    # Same long prefix, different final instruction.
+    assert res.details["depth_decode_tokens"] == 256
+    assert res.details["depth_decode_tok_s"] > 0
+    assert res.details["depth_decode_ttft_s"] > 0
+    assert len(seen) == 3
+    assert seen[0]["temperature"] == 0.0 and seen[0]["max_tokens"] == 16
+    assert seen[1]["temperature"] == 0.0 and seen[1]["max_tokens"] == 16
+    assert seen[2]["temperature"] == 0.0 and seen[2]["max_tokens"] == 256
+    # Same long prefix across all 3 turns, different final instructions.
     cold_txt = seen[0]["messages"][1]["content"]
     warm_txt = seen[1]["messages"][1]["content"]
-    assert cold_txt.splitlines()[:-1] == warm_txt.splitlines()[:-1]
+    dec_txt = seen[2]["messages"][1]["content"]
+    assert cold_txt.splitlines()[:-1] == warm_txt.splitlines()[:-1] == dec_txt.splitlines()[:-1]
     assert cold_txt.splitlines()[-1] != warm_txt.splitlines()[-1]
+    assert dec_txt.splitlines()[-1] != warm_txt.splitlines()[-1]
+
+    tx_rows = [json.loads(line) for line in (tdir / "perf__prefill_1k_r0.jsonl").read_text().splitlines() if line.strip()]
+    phases = [r.get("phase") for r in tx_rows if r.get("event") == "step"]
+    assert phases == ["cold", "warm", "decode"]
 
 
 def test_decode_concurrency_case() -> None:

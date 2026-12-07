@@ -707,6 +707,16 @@ class LongCtxProbeCase:
             failure_reasons=reasons,
             extra_meta={"probe": self.probe, "target_tokens": self.target_tokens},
         )
+        turn_prompt_tokens = [
+            int(s["prompt_tokens"])
+            for s in transcript.step_logs
+            if isinstance(s.get("prompt_tokens"), (int, float))
+        ]
+        max_turn_prompt_tokens = (
+            max(turn_prompt_tokens)
+            if turn_prompt_tokens
+            else transcript.telemetry.get("prompt_tokens")
+        )
         return CaseResult(
             track=self.track,
             track_version=TRACK_VERSIONS["longctx"],
@@ -726,7 +736,8 @@ class LongCtxProbeCase:
             details={
                 "probe": self.probe,
                 "target_tokens": self.target_tokens,
-                "actual_prompt_tokens": transcript.telemetry.get("prompt_tokens"),
+                "actual_prompt_tokens": max_turn_prompt_tokens,
+                "total_prompt_tokens": transcript.telemetry.get("prompt_tokens"),
                 "context_window": context_window,
                 "stop_reason": transcript.stop_reason,
                 "completed_cleanly": completed_cleanly,

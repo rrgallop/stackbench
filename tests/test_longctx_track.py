@@ -192,3 +192,66 @@ def test_longctx_context_window_auto_skip_and_profiles() -> None:
     assert res.status == "skipped"
     assert res.error == "exceeds_context_window"
     assert res.details["context_window"] == 262_144
+
+
+def test_longctx_actual_prompt_tokens_uses_max_single_turn() -> None:
+    turn = {"i": 0}
+
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        turn["i"] += 1
+        if turn["i"] == 1:
+            chunks = [
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "call_1",
+                                        "function": {
+                                            "name": "check_job_log",
+                                            "arguments": json.dumps({"job_id": "JOB-77"}),
+                                        },
+                                    }
+                                ]
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ]
+                },
+                {"choices": [], "usage": {"prompt_tokens": 900_000, "completion_tokens": 40}},
+            ]
+        else:
+            chunks = [
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "content": (
+                                    "JOB-77 restarted due to OOM (cgroup 4096MiB limit). "
+                                    "Live progress: 9,600 of 12,000 items (80.0%), up 5,400 from 4,200 (35.0%), ETA 1.5 hours."
+                                )
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ]
+                },
+                {"choices": [], "usage": {"prompt_tokens": 900_400, "completion_tokens": 60}},
+            ]
+        body = "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
+        return httpx.Response(200, content=body.encode("utf-8"), headers={"content-type": "text/event-stream"})
+
+    client = OpenAICompatClient(
+        base_url="http://localhost:8000/v1",
+        model="big-ctx",
+        transport=httpx.MockTransport(_handler),
+    )
+    case = LongCtxProbeCase(probe="log_triage_and_live_progress", target_tokens=2048)
+    res = case.run(
+        client,
+        RunContext(repeat=0, seed=None, temperature=None, profile="fast", extra={"context_window": 1_048_576}),
+    )
+    assert res.passed is True
+    assert res.details["actual_prompt_tokens"] == 900_400
+    assert res.details["total_prompt_tokens"] == 1_800_400

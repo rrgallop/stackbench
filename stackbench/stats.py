@@ -191,6 +191,27 @@ def _summarize_group(records: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _extract_prefill_by_case(records: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    for rec in records:
+        if rec.get("track") != "perf" or rec.get("status") != "pass":
+            continue
+        det = rec.get("details") or {}
+        if det.get("kind") != "prefill":
+            continue
+        cid = str(rec.get("case_id", ""))
+        out[cid] = {
+            "target_tokens": int(det.get("target_tokens") or 0),
+            "actual_prompt_tokens": det.get("actual_prompt_tokens"),
+            "cold_ttft_s": det.get("cold_ttft_s"),
+            "cold_prefill_tok_s": det.get("cold_prefill_tok_s"),
+            "warm_ttft_s": det.get("warm_ttft_s"),
+            "depth_decode_tok_s": det.get("depth_decode_tok_s"),
+            "depth_decode_tokens": det.get("depth_decode_tokens"),
+        }
+    return out
+
+
 def compare_runs(
     meta_a: dict[str, Any],
     records_a: list[dict[str, Any]],
@@ -234,6 +255,17 @@ def compare_runs(
         gb = sum_b.get("agent_severity", {}).get(sev) or _summarize_group([])
         agent_sev_comparisons[sev] = _compare_groups(ga, gb)
 
+    prefill_a = _extract_prefill_by_case(records_a)
+    prefill_b = _extract_prefill_by_case(records_b)
+    all_prefill_ids = sorted(
+        set(prefill_a) | set(prefill_b),
+        key=lambda cid: int((prefill_a.get(cid) or prefill_b.get(cid) or {}).get("target_tokens") or 0),
+    )
+    perf_prefill = [
+        {"case_id": cid, "a": prefill_a.get(cid), "b": prefill_b.get(cid)}
+        for cid in all_prefill_ids
+    ]
+
     return {
         "run_a": {
             "run_id": meta_a.get("run_id", "run_a"),
@@ -249,6 +281,7 @@ def compare_runs(
         "overall": _compare_groups(sum_a["overall"], sum_b["overall"]),
         "tracks": track_comparisons,
         "agent_severity": agent_sev_comparisons,
+        "perf_prefill": perf_prefill,
     }
 
 
@@ -310,6 +343,33 @@ def format_comparison_markdown(comp: dict[str, Any]) -> str:
         lines.append(
             f"| {name} | {a_str} | {b_str} | {a_chk} | {b_chk} | {delta_str} | {p_str} | {a_tps} | {b_tps} | {a_rr} | {b_rr} |"
         )
+
+    perf_prefill = comp.get("perf_prefill") or []
+    if perf_prefill:
+        lines.extend(
+            [
+                "",
+                "## Perf by Context Depth",
+                "",
+                "| Depth | A Cold TTFT (s) | B Cold TTFT (s) | A Warm TTFT (s) | B Warm TTFT (s) | A Depth Decode tok/s (tok) | B Depth Decode tok/s (tok) |",
+                "|---|---|---|---|---|---|---|",
+            ]
+        )
+        for item in perf_prefill:
+            pa = item.get("a") or {}
+            pb = item.get("b") or {}
+            a_ct = _fmt_opt_float(pa.get("cold_ttft_s"))
+            b_ct = _fmt_opt_float(pb.get("cold_ttft_s"))
+            a_wt = _fmt_opt_float(pa.get("warm_ttft_s"))
+            b_wt = _fmt_opt_float(pb.get("warm_ttft_s"))
+            a_dt = _fmt_opt_float(pa.get("depth_decode_tok_s"))
+            b_dt = _fmt_opt_float(pb.get("depth_decode_tok_s"))
+            a_dn = pa.get("depth_decode_tokens")
+            b_dn = pb.get("depth_decode_tokens")
+            a_dec = f"{a_dt} ({a_dn})" if a_dn is not None else a_dt
+            b_dec = f"{b_dt} ({b_dn})" if b_dn is not None else b_dt
+            lines.append(f"| {item['case_id']} | {a_ct} | {b_ct} | {a_wt} | {b_wt} | {a_dec} | {b_dec} |")
+
     return "\n".join(lines) + "\n"
 
 

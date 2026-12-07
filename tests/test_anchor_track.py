@@ -182,6 +182,7 @@ def test_polyglot_concurrent_workers_and_transcript(tmp_path: Path) -> None:
     )
     assert res.passed is True
     assert res.checks_passed == 2 and res.checks_total == 2
+    assert isinstance(res.telemetry.get("total_s"), (int, float)) and res.telemetry["total_s"] > 0
     assert res.transcript_path == "transcripts/anchor__aider_polyglot_fast20_r0.jsonl"
     tx_lines = [
         json.loads(line)
