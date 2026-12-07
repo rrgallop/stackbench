@@ -60,13 +60,19 @@ DECODE_PROMPTS: dict[str, str] = {
 }
 
 
-def generate_nonrepeating_prefix(target_tokens: int, seed: int, nonce: str) -> str:
+def generate_nonrepeating_prefix(
+    target_tokens: int,
+    seed: int,
+    nonce: str,
+    *,
+    start_seq: int = 1,
+) -> str:
     """Build deterministic non-repeating prose log text calibrated to ~target_tokens."""
     rng = random.Random(seed)
     budget = max(64, int(target_tokens) - 32)
     chunks: list[str] = [f"Session nonce {nonce} targeting {target_tokens} tokens.\n"]
     total_tokens = estimate_bpe_tokens(chunks[0])
-    seq = 1
+    seq = max(1, int(start_seq))
     while total_tokens < budget:
         comp = _COMPONENTS[rng.randrange(len(_COMPONENTS))]
         reg = _REGIONS[rng.randrange(len(_REGIONS))]
@@ -129,12 +135,79 @@ class PrefillCurveCase:
             )
 
         nonce = uuid.uuid4().hex[:12]
+        extra_body = ctx.extra.get("perf_extra_body")
+        t_abs, t_rel = resolve_transcript_path(ctx, self.track, self.case_id)
+
+        scaled_target = self.target_tokens
+        if self.target_tokens >= 4096:
+            cal_prefix = generate_nonrepeating_prefix(
+                2048,
+                seed=900_000 + self.target_tokens + ctx.repeat,
+                nonce=f"cal-{nonce}",
+                start_seq=max(1, (self.target_tokens // 30) // 2),
+            )
+            cal_messages = [
+                {"role": "system", "content": "Follow the final instruction briefly."},
+                {
+                    "role": "user",
+                    "content": f"{cal_prefix}\nFinal instruction: reply with the single word OK.",
+                },
+            ]
+            try:
+                cal_resp = client.chat(
+                    cal_messages,
+                    temperature=0.0,
+                    max_tokens=1,
+                    seed=ctx.seed,
+                    extra_body=extra_body,
+                )
+            except InfraError as exc:
+                err_msg = f"{exc.error_type}: {exc}"
+                append_transcript_record(
+                    t_abs,
+                    {
+                        "event": "grade",
+                        "track": self.track,
+                        "case_id": self.case_id,
+                        "repeat": ctx.repeat,
+                        "passed": False,
+                        "stop_reason": "infra_error",
+                        "failure_reasons": ["infra_error"],
+                        "error": err_msg,
+                    },
+                )
+                return CaseResult(
+                    track=self.track,
+                    track_version=TRACK_VERSIONS["perf"],
+                    case_id=self.case_id,
+                    repeat=ctx.repeat,
+                    seed=ctx.seed,
+                    status="infra_error",
+                    passed=False,
+                    score=0.0,
+                    steps=0,
+                    transcript_path=t_rel,
+                    error=err_msg,
+                )
+            cal_actual = cal_resp.telemetry.prompt_tokens
+            cal_est = estimate_bpe_tokens(cal_prefix)
+            if (
+                cal_actual is not None
+                and cal_actual > 0
+                and cal_est > 0
+                and not cal_resp.telemetry.usage_estimated
+            ):
+                ratio = max(0.5, min(3.0, cal_actual / cal_est))
+                desired_tokens = self.target_tokens
+                if context_window > 0:
+                    desired_tokens = min(desired_tokens, max(64, context_window - 2048))
+                scaled_target = max(64, int(desired_tokens / ratio))
+
         prefix = generate_nonrepeating_prefix(
-            self.target_tokens,
+            scaled_target,
             seed=10_000 + self.target_tokens + ctx.repeat,
             nonce=nonce,
         )
-        extra_body = ctx.extra.get("perf_extra_body")
 
         cold_messages = [
             {"role": "system", "content": "Follow the final instruction briefly."},
@@ -162,7 +235,6 @@ class PrefillCurveCase:
             },
         ]
 
-        t_abs, t_rel = resolve_transcript_path(ctx, self.track, self.case_id)
         append_transcript_record(
             t_abs,
             {

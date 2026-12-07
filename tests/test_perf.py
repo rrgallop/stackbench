@@ -88,6 +88,45 @@ def test_prefill_curve_case_cold_and_warm(tmp_path) -> None:
     assert phases == ["cold", "warm", "decode"]
 
 
+def test_prefill_curve_case_calibrates_for_dense_tokenizer(tmp_path) -> None:
+    from stackbench.tracks.longctx.generator import estimate_bpe_tokens
+
+    seen: list[dict[str, Any]] = []
+    expansion = 1.30
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        seen.append(payload)
+        user_txt = payload["messages"][1]["content"]
+        est = estimate_bpe_tokens(user_txt)
+        actual = int(round(est * expansion))
+        if len(seen) == 1:
+            return _sse_response("O", prompt_tokens=actual, completion_tokens=1)
+        if len(seen) == 4:
+            return _sse_response("Summary " * 32, prompt_tokens=actual, completion_tokens=256)
+        return _sse_response("OK", prompt_tokens=actual, completion_tokens=2)
+
+    client = OpenAICompatClient(
+        base_url="http://localhost:8000/v1",
+        model="m",
+        transport=httpx.MockTransport(handler),
+    )
+    case = PrefillCurveCase(target_tokens=8192)
+    res = case.run(
+        client,
+        RunContext(
+            repeat=0,
+            seed=None,
+            extra={"transcripts_dir": str(tmp_path / "transcripts"), "context_window": 10000},
+        ),
+    )
+
+    assert res.status == "pass"
+    assert len(seen) == 4
+    assert seen[0]["max_tokens"] == 1
+    assert 7000 <= res.details["actual_prompt_tokens"] <= 8600
+
+
 def test_decode_concurrency_case() -> None:
     lock = threading.Lock()
     seen_payloads: list[dict[str, Any]] = []
