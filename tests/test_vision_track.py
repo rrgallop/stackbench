@@ -282,6 +282,27 @@ def test_cua_pixel_coord_mode_and_viewport_prompts() -> None:
         assert "1440x900" in p
         assert "raw pixel coordinates" in p
 
+    norm_prompts: list[str] = []
+
+    def _norm_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        norm_prompts.append(body["messages"][0]["content"][0]["text"])
+        sse = (
+            f"data: {json.dumps({'choices': [{'delta': {'content': json.dumps({'x': 508, 'y': 564})}, 'finish_reason': 'stop'}]})}\n\n"
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, content=sse.encode("utf-8"), headers={"content-type": "text/event-stream"})
+
+    norm_client = OpenAICompatClient(base_url="http://localhost:8000/v1", model="mock-vlm", transport=httpx.MockTransport(_norm_handler))
+    modal_case = VisionCase(case_id="cua_modal_dismiss_and_filter", family="web", description="modal")
+    modal_res = modal_case.run(
+        norm_client,
+        RunContext(repeat=0, seed=None, temperature=None, profile="fast", extra={"cua_coords": "norm1000"}),
+    )
+    assert modal_res.passed is True
+    assert "1440x900" not in norm_prompts[0]
+    assert "normalized 0 to 1000 coordinates" in norm_prompts[0]
+
 
 def test_vision_incomplete_stream_marks_non_clean() -> None:
     def _handler(_request: httpx.Request) -> httpx.Response:

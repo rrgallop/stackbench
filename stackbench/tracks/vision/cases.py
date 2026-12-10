@@ -60,7 +60,8 @@ def _cua_coord_prompt_clause(viewport: list[int], coord_space: str) -> str:
     w, h = int(viewport[0]), int(viewport[1])
     if coord_space == "pixels":
         return f"raw pixel coordinates for this {w}x{h} screenshot where (0, 0) is top-left and ({w}, {h}) is bottom-right"
-    return f"normalized 0 to 1000 coordinates for this {w}x{h} screenshot where (0, 0) is top-left and (1000, 1000) is bottom-right"
+    # Omit pixel dimensions in norm1000 mode; stating WxH causes [0, 1000]-native VLMs to double-normalize.
+    return "normalized 0 to 1000 coordinates where (0, 0) is top-left and (1000, 1000) is bottom-right"
 
 
 def _coords_in_bounds(x: float, y: float, viewport: list[int], coord_space: str) -> bool:
