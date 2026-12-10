@@ -37,6 +37,7 @@ def _cmd_list(args: argparse.Namespace) -> int:
         include_long=args.include_long,
         reso_mode=args.mode,
         include_vision=not args.no_vision,
+        include_web_workflow=not args.no_web,
         with_anchor=args.with_anchor,
         include_swebench=args.include_swebench,
         anchor_languages=_parse_str_csv(args.languages),
@@ -75,6 +76,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         include_long=args.include_long,
         reso_mode=args.mode,
         include_vision=not args.no_vision,
+        include_web_workflow=not args.no_web,
         with_anchor=args.with_anchor,
         include_swebench=args.include_swebench,
         anchor_languages=anchor_langs,
@@ -115,6 +117,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         extra["wall_timeout_s"] = args.wall_timeout_s
     if args.max_steps is not None:
         extra["max_steps"] = args.max_steps
+    if args.max_misclicks is not None:
+        extra["max_misclicks"] = args.max_misclicks
     if args.reasoning_effort and args.reasoning_effort != "default":
         extra["extra_body"] = {"reasoning_effort": args.reasoning_effort}
     if anchor_langs:
@@ -153,6 +157,29 @@ def _cmd_compare(args: argparse.Namespace) -> int:
 def _cmd_publish(args: argparse.Namespace) -> int:
     paths = write_publish_bundle(args.run_dirs, args.out_dir)
     print(json.dumps({k: str(v) for k, v in paths.items()}, indent=2))
+    return 0
+
+
+def _cmd_replay(args: argparse.Namespace) -> int:
+    from stackbench.replay import export_static_replay_html, serve_replay
+
+    if args.export_html:
+        out = export_static_replay_html(
+            args.run_a,
+            args.export_html,
+            run_b=args.run_b,
+            case_ids=args.cases,
+        )
+        print(json.dumps({"html": str(out)}, indent=2))
+        return 0
+
+    serve_replay(
+        args.run_a,
+        args.run_b,
+        host=args.host,
+        port=args.port,
+        open_browser=not args.no_open,
+    )
     return 0
 
 
@@ -223,6 +250,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("--pack-dir", action="append", help="Load external task pack directory")
     p_list.add_argument("--include-long", action="store_true", help="Include 256k/512k longctx depths in fast profile")
     p_list.add_argument("--no-vision", action="store_true", help="Exclude vision track")
+    p_list.add_argument("--no-web", action="store_true", help="Exclude web_workflow track")
     p_list.add_argument("--with-anchor", action="store_true", help="Include Aider Polyglot anchor")
     p_list.add_argument("--include-swebench", action="store_true", help="Include SWE-bench Verified anchor")
     p_list.add_argument("--languages", default=None, help="Comma-separated language subset for Aider Polyglot")
@@ -245,7 +273,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--temperature", type=float, default=None, help="Optional sampling temperature for quality tracks")
     p_run.add_argument("--timeout-s", type=float, default=600.0, help="Per-request read timeout")
     p_run.add_argument("--wall-timeout-s", type=float, default=None, help="Per-milestone wall-clock budget in seconds (0 = unlimited)")
-    p_run.add_argument("--max-steps", type=int, default=None, help="Max agent loop steps per coding milestone")
+    p_run.add_argument("--max-steps", type=int, default=None, help="Max agent loop steps per coding or web workflow case")
+    p_run.add_argument("--max-misclicks", type=int, default=None, help="Max non-interactive misclicks per web_workflow case")
     p_run.add_argument("--workers", type=int, default=4, help="Concurrent worker count for non-perf jobs")
     p_run.add_argument(
         "--sandbox",
@@ -259,6 +288,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--longctx-depths", default=None, help="Comma-separated longctx token depths")
     p_run.add_argument("--include-long", action="store_true", help="Include 256k/512k longctx depths in fast profile")
     p_run.add_argument("--no-vision", action="store_true", help="Skip vision track")
+    p_run.add_argument("--no-web", action="store_true", help="Skip web_workflow track")
     p_run.add_argument("--with-anchor", action="store_true", help="Include Aider Polyglot anchor")
     p_run.add_argument("--include-swebench", action="store_true", help="Include SWE-bench Verified anchor")
     p_run.add_argument("--languages", default=None, help="Comma-separated language subset for Aider Polyglot")
@@ -288,6 +318,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_pub.add_argument("run_dirs", nargs="+")
     p_pub.add_argument("--out-dir", required=True)
     p_pub.set_defaults(func=_cmd_publish)
+
+    p_rep = sub.add_parser("replay", help="Launch or export the interactive Film Room replay UI for 1 or 2 runs")
+    p_rep.add_argument("run_a", help="Primary run directory")
+    p_rep.add_argument("run_b", nargs="?", default=None, help="Optional second run directory for side-by-side comparison")
+    p_rep.add_argument("--host", default="127.0.0.1", help="Bind host for live replay server")
+    p_rep.add_argument("--port", type=int, default=8765, help="Port for live replay server")
+    p_rep.add_argument("--no-open", action="store_true", help="Do not automatically open the browser")
+    p_rep.add_argument("--export-html", default=None, help="Export a self-contained static replay HTML file instead of serving")
+    p_rep.add_argument("--cases", action="append", help="Optional case ID filter when exporting static HTML")
+    p_rep.set_defaults(func=_cmd_replay)
 
     p_anc = sub.add_parser("anchor", help="Optional public coding anchor utilities")
     anc_sub = p_anc.add_subparsers(dest="anchor_cmd", required=True)

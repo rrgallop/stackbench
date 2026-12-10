@@ -13,6 +13,7 @@ from stackbench.tracks.perf import build_perf_cases
 from stackbench.tracks.reso_pipeline.orchestrator import build_reso_cases
 from stackbench.tracks.structured import build_structured_cases
 from stackbench.tracks.vision import build_vision_cases
+from stackbench.tracks.web_workflow import build_web_workflow_cases
 
 
 @dataclass
@@ -53,6 +54,7 @@ def build_registry(
     include_long: bool = False,
     reso_mode: str | None = None,
     include_vision: bool = True,
+    include_web_workflow: bool = True,
     with_anchor: bool = False,
     include_swebench: bool = False,
     anchor_languages: list[str] | None = None,
@@ -72,6 +74,8 @@ def build_registry(
     reg.cases.extend(build_structured_cases(profile=profile))
     if include_vision:
         reg.cases.extend(build_vision_cases())
+    if include_web_workflow:
+        reg.cases.extend(build_web_workflow_cases())
     reg.cases.extend(
         build_anchor_cases(
             profile=profile,

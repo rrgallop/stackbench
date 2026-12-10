@@ -8,6 +8,7 @@ TRACK_VERSIONS: dict[str, str] = {
     "longctx": "3.0.0",
     "structured": "2.0.0",
     "vision": "2.0.0",
+    "web_workflow": "1.0.0",
     "anchor": "2.0.0",
 }
 

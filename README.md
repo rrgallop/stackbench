@@ -13,12 +13,13 @@ All quality graders are deterministic code or hidden `pytest` acceptance suites 
 - `longctx`: 7 non-neon procedural probes scaled across context depths up to 900k tokens with automatic `> 0.92 * context_window` skipping.
 - `structured`: 14 dense synthetic JSON extraction, audit, scheduling, contract-precedence, RFC 6902 diff-patch, and citation verification cases.
 - `vision`: 10 multimodal cases combining 5 blinded property contact-sheet evaluations (`fixtures/vision/properties/MANIFEST.json`) and 5 static 1440x900 Playwright-rendered web CUA and OCR/diff tasks (`fixtures/vision/web/`).
+- `web_workflow`: 2 live interactive 1440x900 Playwright browser workflows against dense offline FastAPI mock apps (`paragon_mls_export`, mirroring CRMLS Paragon residential search and CSV export; and `storefront_checkout`, mirroring Amazon search, filters, variant/purchase-mode selection, upsell dismissal, promo code, and multi-section checkout) with generous wall-clock/action/misclick budgets, per-step frame capture, and deterministic CSV/order-state grading.
 - `anchor`: Real execution adapters for Aider Polyglot (`polyglot_hard60` and `polyglot_full225`, native 2-turn search/replace edit loop with `--languages` filtering) and SWE-bench Verified (`swebench_verified_slice50`, Docker `--network=none` + official `swebench` grader).
 
 ## Profiles
 
-- `--profile fast`: Condensed `perf` (8k/32k/64k, concurrency 1/4), lean coding slice (`reso_pipeline/isolated_m6`, `git_workflow/fork_merge_conflict`, and `anchor/aider_polyglot_fast20`), `agent` (16 cases with Safety vs Accuracy severity tiers), `longctx` (4 core probes x 32k/128k, plus 256k/512k with `--include-long`), `structured` (6 hardest cases), and `vision` (10 cases, skip with `--no-vision`). Every executed case writes an inspectable JSONL transcript under `results/<run_id>/transcripts/`.
-- `--profile full`: Full `perf` (8k to 256k, concurrency 1/2/4/8), full `reso_pipeline` (`continuous_m1_to_m6` + `isolated_m1..m6`), `fork_merge_conflict`, `agent` (16 x 10), `longctx` (32k to 900k x 3), `structured` (14 x 5), `vision` (10 x 3), and `anchor` (`polyglot_full225`, plus `--include-swebench`).
+- `--profile fast`: Condensed `perf` (8k/32k/64k, concurrency 1/4), lean coding slice (`reso_pipeline/isolated_m6`, `git_workflow/fork_merge_conflict`, and `anchor/aider_polyglot_fast20`), `agent` (16 cases with Safety vs Accuracy severity tiers), `longctx` (4 core probes x 32k/128k, plus 256k/512k with `--include-long`), `structured` (6 hardest cases), `vision` (10 cases, skip with `--no-vision`), and `web_workflow` (2 live Playwright workflows, skip with `--no-web`). Every executed case writes an inspectable JSONL transcript under `results/<run_id>/transcripts/`.
+- `--profile full`: Full `perf` (8k to 256k, concurrency 1/2/4/8), full `reso_pipeline` (`continuous_m1_to_m6` + `isolated_m1..m6`), `fork_merge_conflict`, `agent` (16 x 10), `longctx` (32k to 900k x 3), `structured` (14 x 5), `vision` (10 x 3), `web_workflow` (2 live Playwright workflows), and `anchor` (`polyglot_full225`, plus `--include-swebench`).
 
 ## Installation
 
@@ -69,11 +70,13 @@ stackbench sandbox build
 stackbench run --profile fast --sandbox docker --model local-model
 ```
 
-Resume an interrupted run, compare two runs, or export sanitized summaries:
+Resume an interrupted run, compare two runs, replay runs visually, or export sanitized summaries:
 
 ```bash
 stackbench run --resume results/<run_id>
 stackbench compare results/<run_a> results/<run_b>
+stackbench replay results/<run_a> results/<run_b>
+stackbench replay results/<run_a> results/<run_b> --export-html replay.html
 stackbench publish results/<run_a> results/<run_b> --out-dir published/
 ```
 

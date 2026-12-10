@@ -24,6 +24,7 @@ PROFILE_REPEATS: dict[str, dict[str, int]] = {
         "agent": 3,
         "structured": 1,
         "vision": 1,
+        "web_workflow": 1,
         "anchor": 1,
     },
     "full": {
@@ -34,6 +35,7 @@ PROFILE_REPEATS: dict[str, dict[str, int]] = {
         "agent": 10,
         "structured": 5,
         "vision": 3,
+        "web_workflow": 1,
         "anchor": 1,
     },
     "ab": {
@@ -44,6 +46,7 @@ PROFILE_REPEATS: dict[str, dict[str, int]] = {
         "agent": 20,
         "structured": 20,
         "vision": 20,
+        "web_workflow": 3,
         "anchor": 1,
     },
 }

@@ -18,6 +18,7 @@ from stackbench.tracks.perf import DecodeConcurrencyCase, PrefillCurveCase
 from stackbench.tracks.reso_pipeline.orchestrator import ResoIsolatedMilestoneCase
 from stackbench.tracks.structured.cases import STRUCTURED_CASE_SPECS, StructuredTrackCase
 from stackbench.tracks.vision.cases import VisionCase
+from stackbench.tracks.web_workflow.cases import WebWorkflowCase
 
 
 def test_all_tracks_write_inspectable_transcripts(tmp_path: Path) -> None:
@@ -52,6 +53,7 @@ def test_all_tracks_write_inspectable_transcripts(tmp_path: Path) -> None:
         StructuredTrackCase(spec=STRUCTURED_CASE_SPECS[0]),
         VisionCase(case_id="campaign_reshoot_detector", family="properties", description="reshoot"),
         VisionCase(case_id="cua_modal_dismiss_and_filter", family="web", description="modal"),
+        WebWorkflowCase(case_id="paragon_mls_export", description="paragon", max_steps=1),
         ForkMergeConflictCase(max_steps=1),
         ResoIsolatedMilestoneCase(milestone=1, max_steps=1, n_properties=40),
         AiderPolyglotAnchorCase(slice_name="fast20", languages=["python"]),
@@ -92,4 +94,14 @@ def test_all_tracks_write_inspectable_transcripts(tmp_path: Path) -> None:
         if rec["track"] == "vision":
             assert any(row.get("image_paths") for row in lines), f"Missing image_paths in vision transcript {rel}"
 
-    assert tracks_seen == {"perf", "agent", "longctx", "structured", "vision", "git_workflow", "reso_pipeline", "anchor"}
+    assert tracks_seen == {
+        "perf",
+        "agent",
+        "longctx",
+        "structured",
+        "vision",
+        "web_workflow",
+        "git_workflow",
+        "reso_pipeline",
+        "anchor",
+    }
