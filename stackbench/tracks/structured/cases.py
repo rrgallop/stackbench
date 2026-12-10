@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from stackbench import TRACK_VERSIONS
-from stackbench.client import InfraError, OpenAICompatClient
+from stackbench.client import InfraError, OpenAICompatClient, classify_response_stop_reason
 from stackbench.copy_lint import lint_plain_copy
 from stackbench.packs import RunContext
 from stackbench.schema import CaseResult
@@ -1023,7 +1023,12 @@ class StructuredTrackCase:
                 error=err_msg,
             )
 
+        stop_reason, completed_cleanly = classify_response_stop_reason(resp)
         passed, reasons = self.spec.grader(resp.content)
+        if not completed_cleanly:
+            passed = False
+            if stop_reason not in reasons:
+                reasons = [stop_reason, *reasons]
         tel_dict = resp.telemetry.to_dict()
         append_transcript_record(
             t_abs,
@@ -1048,7 +1053,8 @@ class StructuredTrackCase:
                 "case_id": self.case_id,
                 "repeat": ctx.repeat,
                 "passed": passed,
-                "stop_reason": "completed",
+                "stop_reason": stop_reason,
+                "completed_cleanly": completed_cleanly,
                 "failure_reasons": reasons,
                 "telemetry": tel_dict,
             },
@@ -1065,9 +1071,11 @@ class StructuredTrackCase:
             checks_passed=1 if passed else 0,
             checks_total=1,
             steps=1,
+            stop_reason=stop_reason,
+            completed_cleanly=completed_cleanly,
             transcript_path=t_rel,
             telemetry=tel_dict,
-            details={"failure_reasons": reasons},
+            details={"failure_reasons": reasons, "completed_cleanly": completed_cleanly},
         )
 
 

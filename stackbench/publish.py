@@ -136,6 +136,9 @@ def _render_markdown(entries: list[dict[str, Any]]) -> str:
         rr_str = f"{ov['reasoning_token_ratio'] * 100.0:.1f}%"
         eng_quant = f"{meta.get('engine', 'n/a')} / {meta.get('quant', 'n/a')}"
         prof_eff = f"{meta.get('profile', 'n/a')} / {meta.get('reasoning_effort', 'default')}"
+        cua_coords = str(meta.get("cua_coords") or "norm1000")
+        if cua_coords != "norm1000":
+            prof_eff = f"{prof_eff} / cua:{cua_coords}"
         model_lbl = _model_label(meta)
         lines.append(
             f"| {model_lbl} | {prof_eff} | {meta.get('hardware_profile', 'n/a')} | {eng_quant} "
@@ -224,6 +227,7 @@ def _render_csv(entries: list[dict[str, Any]]) -> str:
         "kv_quant",
         "spec_decode",
         "reasoning_effort",
+        "cua_coords",
         "tp",
         "context_window",
         "track",
@@ -266,6 +270,7 @@ def _render_csv(entries: list[dict[str, Any]]) -> str:
                     "kv_quant": meta.get("kv_quant", ""),
                     "spec_decode": meta.get("spec_decode", ""),
                     "reasoning_effort": meta.get("reasoning_effort", ""),
+                    "cua_coords": meta.get("cua_coords", "norm1000"),
                     "tp": meta.get("tp", ""),
                     "context_window": meta.get("context_window", ""),
                     "track": track_name,
@@ -300,6 +305,7 @@ def _render_charts(entries: list[dict[str, Any]]) -> dict[str, Any]:
                 "hardware_profile": meta.get("hardware_profile"),
                 "engine": meta.get("engine"),
                 "quant": meta.get("quant"),
+                "cua_coords": meta.get("cua_coords", "norm1000"),
                 "suite_version": meta.get("suite_version"),
                 "overall": summary["overall"],
                 "tracks": summary["tracks"],

@@ -526,6 +526,10 @@ def _append_transcript_step(transcript_path: Path | None, record: dict[str, Any]
 
 def _classify_no_tool_stop(finish_reason: str | None, content: str) -> str:
     fr = (finish_reason or "").strip().lower()
+    if fr == "wall_timeout":
+        return "wall_timeout"
+    if fr == "stream_eof_incomplete":
+        return "stream_eof_incomplete"
     if fr == "length":
         return "truncated_length"
     if fr and fr not in {"stop", "end_turn"}:

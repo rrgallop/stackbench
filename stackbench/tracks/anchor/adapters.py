@@ -256,6 +256,14 @@ def check_anchor_environment(*, polyglot_dir: Path | str | None = None) -> dict[
         "cmake": shutil.which("cmake"),
         "docker": shutil.which("docker"),
     }
+    # macOS ships a /usr/bin/javac stub that exits non-zero when no JDK is installed.
+    if tools["javac"]:
+        try:
+            proc = subprocess.run([tools["javac"], "-version"], capture_output=True, text=True, timeout=5, check=False)
+            if proc.returncode != 0:
+                tools["javac"] = None
+        except (OSError, subprocess.TimeoutExpired):
+            tools["javac"] = None
     docker_daemon_ok = False
     if tools["docker"]:
         try:

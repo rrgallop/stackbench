@@ -163,7 +163,11 @@ def run_chat_loop(
             if not resp.tool_calls or tool_executor is None:
                 turn_rec.assistant_text = resp.content
                 fr = (tel.finish_reason or "").strip().lower()
-                if fr == "length":
+                if fr == "wall_timeout":
+                    transcript.stop_reason = "wall_timeout"
+                elif fr == "stream_eof_incomplete":
+                    transcript.stop_reason = "stream_eof_incomplete"
+                elif fr == "length":
                     transcript.stop_reason = "truncated_length"
                 elif not resp.content.strip():
                     transcript.stop_reason = "empty_response_no_tools"

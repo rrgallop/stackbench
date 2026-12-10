@@ -108,11 +108,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
         kv_quant=args.kv_quant,
         spec_decode=args.spec_decode,
         reasoning_effort=args.reasoning_effort,
+        cua_coords=args.cua_coords,
         tp=args.tp,
         context_window=args.context_window,
     )
 
-    extra: dict[str, object] = {"sandbox": args.sandbox}
+    extra: dict[str, object] = {"sandbox": args.sandbox, "cua_coords": args.cua_coords}
     if args.wall_timeout_s is not None:
         extra["wall_timeout_s"] = args.wall_timeout_s
     if args.max_steps is not None:
@@ -300,6 +301,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--kv-quant", default="unspecified")
     p_run.add_argument("--spec-decode", default="none")
     p_run.add_argument("--reasoning-effort", default="default")
+    p_run.add_argument(
+        "--cua-coords",
+        choices=["norm1000", "pixels"],
+        default="norm1000",
+        help="Coordinate space for vision CUA click tasks (default: norm1000)",
+    )
     p_run.add_argument("--tp", type=int, default=1)
     p_run.add_argument("--context-window", type=int, default=0)
     p_run.set_defaults(func=_cmd_run)

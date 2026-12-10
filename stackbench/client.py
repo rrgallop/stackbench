@@ -74,6 +74,21 @@ class ChatResponse:
     raw_usage: dict[str, Any] = field(default_factory=dict)
 
 
+def classify_response_stop_reason(resp: ChatResponse) -> tuple[str, bool]:
+    fr = (resp.telemetry.finish_reason or "").strip().lower()
+    if fr == "wall_timeout":
+        return "wall_timeout", False
+    if fr == "stream_eof_incomplete":
+        return "stream_eof_incomplete", False
+    if fr == "length":
+        return "truncated_length", False
+    if fr and fr not in {"stop", "end_turn", "tool_calls", "function_call"}:
+        return f"abnormal_finish:{fr}", False
+    if not resp.content.strip() and not resp.tool_calls:
+        return "empty_response", False
+    return "completed", True
+
+
 class OpenAICompatClient:
     """Streaming OpenAI-compatible /v1/chat/completions client with per-step telemetry."""
 
@@ -209,6 +224,9 @@ class OpenAICompatClient:
         tool_acc: dict[int, dict[str, str]] = {}
         finish_reason: str | None = None
         raw_usage: dict[str, Any] = {}
+        saw_done = False
+        wall_timed_out = False
+        error_type: str | None = None
 
         timeout = httpx.Timeout(connect=30.0, read=self.timeout_s, write=60.0, pool=30.0)
         client_kwargs: dict[str, Any] = {"timeout": timeout}
@@ -236,6 +254,9 @@ class OpenAICompatClient:
                         )
 
                     for line in resp.iter_lines():
+                        if self.timeout_s > 0 and (time.perf_counter() - t_start) >= self.timeout_s:
+                            wall_timed_out = True
+                            break
                         if not line:
                             continue
                         if not line.startswith("data:"):
@@ -243,6 +264,7 @@ class OpenAICompatClient:
                         data_str = line[5:].strip()
                         if not data_str or data_str == "[DONE]":
                             if data_str == "[DONE]":
+                                saw_done = True
                                 break
                             continue
                         try:
@@ -303,6 +325,17 @@ class OpenAICompatClient:
         total_s = time.perf_counter() - t_start
         content = "".join(content_parts)
         reasoning = "".join(reasoning_parts)
+        has_any_output = bool(content or reasoning or tool_acc)
+        if wall_timed_out:
+            if not has_any_output:
+                raise InfraError("timeout", f"Request exceeded wall timeout after {self.timeout_s}s")
+            finish_reason = "wall_timeout"
+            error_type = "wall_timeout"
+        elif finish_reason is None and not saw_done:
+            if not has_any_output:
+                raise InfraError("stream_error", "SSE stream closed before [DONE] or finish_reason")
+            finish_reason = "stream_eof_incomplete"
+            error_type = "stream_eof_incomplete"
 
         tool_calls: list[ToolCall] = []
         malformed_tool_args = 0
@@ -394,6 +427,7 @@ class OpenAICompatClient:
             malformed_tool_args=malformed_tool_args,
             markup_leaks=detect_markup_leaks(content),
             undeclared_tools=undeclared_tools,
+            error_type=error_type,
         )
         return ChatResponse(
             content=content,

@@ -223,3 +223,77 @@ def test_cua_multistep_flow_mock_e2e_and_missing_manifest_skip(tmp_path: Path) -
     skip_res = prop_case.run(client, RunContext(repeat=0, seed=None, temperature=None, profile="fast"))
     assert skip_res.status == "skipped"
     assert skip_res.error == "missing_property_fixtures_manifest"
+
+
+def test_cua_pixel_coord_mode_and_viewport_prompts() -> None:
+    modal_meta = json.loads((WEB_FIXTURES_DIR / "modal_dismiss.json").read_text(encoding="utf-8"))
+    bx = modal_meta["valid_target_boxes"]["modal_dismiss_btn"]
+    px_x = round((bx[0] + bx[2]) / 2.0)
+    px_y = round((bx[1] + bx[3]) / 2.0)
+    ok_px, reasons_px, det_px = grade_cua_modal_dismiss(
+        json.dumps({"x": px_x, "y": px_y}), modal_meta, coord_space="pixels"
+    )
+    assert ok_px is True and reasons_px == [] and det_px["coord_space"] == "pixels"
+    assert grade_cua_modal_dismiss(json.dumps({"x": 1500, "y": 500}), modal_meta, coord_space="pixels")[0] is False
+
+    row14_meta = json.loads((WEB_FIXTURES_DIR / "dense_table_row_action.json").read_text(encoding="utf-8"))
+    tb = row14_meta["target_box"]
+    rx = round((tb[0] + tb[2]) / 2.0)
+    ry = round((tb[1] + tb[3]) / 2.0)
+    assert grade_cua_dense_table_row_action(json.dumps({"x": rx, "y": ry}), row14_meta, coord_space="pixels")[0] is True
+
+    flow_meta = json.loads((WEB_FIXTURES_DIR / "flow_boxes.json").read_text(encoding="utf-8"))
+    b1 = flow_meta["screen1_valid_boxes"][0]
+    b2 = flow_meta["screen2_target_box"]
+    b3 = flow_meta["screen3_target_box"]
+
+    def _px_center(b: list[int]) -> dict[str, int]:
+        return {"x": round((b[0] + b[2]) / 2.0), "y": round((b[1] + b[3]) / 2.0)}
+
+    replies = [
+        json.dumps(_px_center(b1)),
+        json.dumps(_px_center(b2)),
+        json.dumps(_px_center(b3)),
+        json.dumps(flow_meta["expected_final_json"]),
+    ]
+    seen_prompts: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        content = body["messages"][0]["content"]
+        seen_prompts.append(content[0]["text"])
+        text = replies[len(seen_prompts) - 1]
+        sse = (
+            f"data: {json.dumps({'choices': [{'delta': {'content': text}, 'finish_reason': 'stop'}]})}\n\n"
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, content=sse.encode("utf-8"), headers={"content-type": "text/event-stream"})
+
+    client = OpenAICompatClient(base_url="http://localhost:8000/v1", model="mock-vlm", transport=httpx.MockTransport(_handler))
+    flow_case = VisionCase(case_id="cua_multistep_browser_flow", family="web", description="flow")
+    res = flow_case.run(
+        client,
+        RunContext(repeat=0, seed=None, temperature=None, profile="fast", extra={"cua_coords": "pixels"}),
+    )
+    assert res.passed is True
+    assert res.checks_passed == 4
+    assert res.details["coord_space"] == "pixels"
+    for p in seen_prompts[:3]:
+        assert "1440x900" in p
+        assert "raw pixel coordinates" in p
+
+
+def test_vision_incomplete_stream_marks_non_clean() -> None:
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        chunk = {"choices": [{"delta": {"reasoning_content": "checking row 14..."}, "finish_reason": None}]}
+        sse = f"data: {json.dumps(chunk)}\n\n"
+        return httpx.Response(200, content=sse.encode("utf-8"), headers={"content-type": "text/event-stream"})
+
+    client = OpenAICompatClient(base_url="http://localhost:8000/v1", model="mock-vlm", transport=httpx.MockTransport(_handler))
+    case = VisionCase(case_id="cua_dense_table_row_action", family="web", description="row14")
+    res = case.run(client, RunContext(repeat=0, seed=None, temperature=None, profile="fast"))
+    assert res.status == "fail"
+    assert res.passed is False
+    assert res.completed_cleanly is False
+    assert res.stop_reason == "stream_eof_incomplete"
+    assert "stream_eof_incomplete" in res.details["failure_reasons"]

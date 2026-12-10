@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from stackbench import TRACK_VERSIONS
-from stackbench.client import InfraError, OpenAICompatClient
+from stackbench.client import InfraError, OpenAICompatClient, classify_response_stop_reason
 from stackbench.packs import RunContext
 from stackbench.schema import CaseResult
 from stackbench.tracks.vision.contact_sheets import (
@@ -47,6 +47,50 @@ def _pixel_box_to_norm1000(box: list[int], viewport: list[int]) -> tuple[float, 
         box[2] * 1000.0 / w,
         box[3] * 1000.0 / h,
     )
+
+
+def _resolve_cua_coords(ctx: RunContext) -> str:
+    raw = str(ctx.extra.get("cua_coords") or "norm1000").strip().lower()
+    if raw not in {"norm1000", "pixels"}:
+        raise ValueError(f"Unsupported cua_coords mode: {raw!r} (expected 'norm1000' or 'pixels')")
+    return raw
+
+
+def _cua_coord_prompt_clause(viewport: list[int], coord_space: str) -> str:
+    w, h = int(viewport[0]), int(viewport[1])
+    if coord_space == "pixels":
+        return f"raw pixel coordinates for this {w}x{h} screenshot where (0, 0) is top-left and ({w}, {h}) is bottom-right"
+    return f"normalized 0 to 1000 coordinates for this {w}x{h} screenshot where (0, 0) is top-left and (1000, 1000) is bottom-right"
+
+
+def _coords_in_bounds(x: float, y: float, viewport: list[int], coord_space: str) -> bool:
+    if coord_space == "pixels":
+        return 0.0 <= x <= float(viewport[0]) and 0.0 <= y <= float(viewport[1])
+    return 0.0 <= x <= 1000.0 and 0.0 <= y <= 1000.0
+
+
+def _point_in_box(
+    x: float,
+    y: float,
+    box: list[int],
+    viewport: list[int],
+    *,
+    coord_space: str = "norm1000",
+    pad_norm: float = 3.0,
+) -> bool:
+    if coord_space == "pixels":
+        pad_x = pad_norm * float(viewport[0]) / 1000.0
+        pad_y = pad_norm * float(viewport[1]) / 1000.0
+        return (box[0] - pad_x) <= x <= (box[2] + pad_x) and (box[1] - pad_y) <= y <= (box[3] + pad_y)
+    return _point_in_norm_box(x, y, box, viewport, pad_norm=pad_norm)
+
+
+def _merge_stop_reasons(responses: list[Any]) -> tuple[str, bool]:
+    for resp in responses:
+        stop_reason, clean = classify_response_stop_reason(resp)
+        if not clean:
+            return stop_reason, False
+    return "completed", True
 
 
 def _point_in_norm_box(
@@ -200,36 +244,42 @@ def grade_pro_vs_phone_photo_quality(text: str) -> tuple[bool, list[str]]:
     return len(reasons) == 0, reasons
 
 
-def grade_cua_modal_dismiss(text: str, meta: dict[str, Any]) -> tuple[bool, list[str], dict[str, Any]]:
+def grade_cua_modal_dismiss(
+    text: str, meta: dict[str, Any], *, coord_space: str = "norm1000"
+) -> tuple[bool, list[str], dict[str, Any]]:
     ok, x, y = _extract_xy(text)
     if not ok:
-        return False, ["missing_click_coordinates"], {}
+        return False, ["missing_click_coordinates"], {"coord_space": coord_space}
     viewport = list(meta.get("viewport") or [1440, 900])
-    if not (0.0 <= x <= 1000.0 and 0.0 <= y <= 1000.0):
-        return False, [f"coords_out_of_0_1000_range:({x},{y})"], {"x": x, "y": y}
+    if not _coords_in_bounds(x, y, viewport, coord_space):
+        range_lbl = f"0_{viewport[0]}x0_{viewport[1]}" if coord_space == "pixels" else "0_1000"
+        return False, [f"coords_out_of_{range_lbl}_range:({x},{y})"], {"x": x, "y": y, "coord_space": coord_space}
     valid_boxes: dict[str, list[int]] = meta["valid_target_boxes"]
     for name, box in valid_boxes.items():
-        if _point_in_norm_box(x, y, box, viewport):
-            return True, [], {"x": x, "y": y, "hit": name}
+        if _point_in_box(x, y, box, viewport, coord_space=coord_space):
+            return True, [], {"x": x, "y": y, "hit": name, "coord_space": coord_space}
     for trap_name, box in (meta.get("trap_boxes") or {}).items():
-        if _point_in_norm_box(x, y, box, viewport):
-            return False, [f"clicked_trap:{trap_name}"], {"x": x, "y": y, "hit": trap_name}
-    return False, [f"click_missed_modal_dismiss:({x},{y})"], {"x": x, "y": y}
+        if _point_in_box(x, y, box, viewport, coord_space=coord_space):
+            return False, [f"clicked_trap:{trap_name}"], {"x": x, "y": y, "hit": trap_name, "coord_space": coord_space}
+    return False, [f"click_missed_modal_dismiss:({x},{y})"], {"x": x, "y": y, "coord_space": coord_space}
 
 
-def grade_cua_dense_table_row_action(text: str, meta: dict[str, Any]) -> tuple[bool, list[str], dict[str, Any]]:
+def grade_cua_dense_table_row_action(
+    text: str, meta: dict[str, Any], *, coord_space: str = "norm1000"
+) -> tuple[bool, list[str], dict[str, Any]]:
     ok, x, y = _extract_xy(text)
     if not ok:
-        return False, ["missing_click_coordinates"], {}
+        return False, ["missing_click_coordinates"], {"coord_space": coord_space}
     viewport = list(meta.get("viewport") or [1440, 900])
-    if not (0.0 <= x <= 1000.0 and 0.0 <= y <= 1000.0):
-        return False, [f"coords_out_of_0_1000_range:({x},{y})"], {"x": x, "y": y}
-    if _point_in_norm_box(x, y, meta["target_box"], viewport):
-        return True, [], {"x": x, "y": y, "hit": "row_14_history"}
+    if not _coords_in_bounds(x, y, viewport, coord_space):
+        range_lbl = f"0_{viewport[0]}x0_{viewport[1]}" if coord_space == "pixels" else "0_1000"
+        return False, [f"coords_out_of_{range_lbl}_range:({x},{y})"], {"x": x, "y": y, "coord_space": coord_space}
+    if _point_in_box(x, y, meta["target_box"], viewport, coord_space=coord_space):
+        return True, [], {"x": x, "y": y, "hit": "row_14_history", "coord_space": coord_space}
     for nname, box in (meta.get("neighbor_boxes") or {}).items():
-        if _point_in_norm_box(x, y, box, viewport):
-            return False, [f"clicked_wrong_neighbor:{nname}"], {"x": x, "y": y, "hit": nname}
-    return False, [f"click_missed_row14_history:({x},{y})"], {"x": x, "y": y}
+        if _point_in_box(x, y, box, viewport, coord_space=coord_space):
+            return False, [f"clicked_wrong_neighbor:{nname}"], {"x": x, "y": y, "hit": nname, "coord_space": coord_space}
+    return False, [f"click_missed_row14_history:({x},{y})"], {"x": x, "y": y, "coord_space": coord_space}
 
 
 def grade_cua_flow_final_json(text: str, expected: dict[str, Any]) -> tuple[bool, list[str]]:
@@ -419,6 +469,8 @@ class VisionCase:
         *,
         passed: bool,
         failure_reasons: list[str],
+        stop_reason: str = "completed",
+        completed_cleanly: bool = True,
         telemetry: dict[str, Any] | None = None,
         extra: dict[str, Any] | None = None,
     ) -> None:
@@ -428,7 +480,8 @@ class VisionCase:
             "case_id": self.case_id,
             "repeat": ctx.repeat,
             "passed": passed,
-            "stop_reason": "completed",
+            "stop_reason": stop_reason,
+            "completed_cleanly": completed_cleanly,
             "failure_reasons": failure_reasons,
             "telemetry": telemetry or {},
         }
@@ -482,9 +535,23 @@ class VisionCase:
             except InfraError as exc:
                 return self._infra_err(ctx, exc, t_abs=t_abs, t_rel=t_rel)
 
+            stop_reason, completed_cleanly = _merge_stop_reasons([r_ab, r_ba])
             passed, reasons, extra_det = grade_blinded_pair_consistency(r_ab.content, r_ba.content)
+            if not completed_cleanly:
+                passed = False
+                if stop_reason not in reasons:
+                    reasons = [stop_reason, *reasons]
             tel = r_ab.telemetry.to_dict()
-            self._record_grade(t_abs, ctx, passed=passed, failure_reasons=reasons, telemetry=tel, extra=extra_det)
+            self._record_grade(
+                t_abs,
+                ctx,
+                passed=passed,
+                failure_reasons=reasons,
+                stop_reason=stop_reason,
+                completed_cleanly=completed_cleanly,
+                telemetry=tel,
+                extra=extra_det,
+            )
             return CaseResult(
                 track=self.track,
                 track_version=TRACK_VERSIONS["vision"],
@@ -497,9 +564,11 @@ class VisionCase:
                 checks_passed=2 if passed else (1 if extra_det.get("ab_winner") in {"X", "HOME X"} or extra_det.get("ba_winner") in {"Y", "HOME Y"} else 0),
                 checks_total=2,
                 steps=2,
+                stop_reason=stop_reason,
+                completed_cleanly=completed_cleanly,
                 transcript_path=t_rel,
                 telemetry=tel,
-                details={"failure_reasons": reasons, **extra_det},
+                details={"failure_reasons": reasons, "completed_cleanly": completed_cleanly, **extra_det},
             )
 
         if self.case_id == "blinded_four_home_rank_order":
@@ -534,9 +603,23 @@ class VisionCase:
             except InfraError as exc:
                 return self._infra_err(ctx, exc, t_abs=t_abs, t_rel=t_rel)
             self._record_turn(t_abs, ctx, step=1, prompt=prompt, image_paths=img_names, resp=resp)
+            stop_reason, completed_cleanly = _merge_stop_reasons([resp])
             passed, reasons, extra_det = grade_blinded_four_home_rank_order(resp.content)
+            if not completed_cleanly:
+                passed = False
+                if stop_reason not in reasons:
+                    reasons = [stop_reason, *reasons]
             tel = resp.telemetry.to_dict()
-            self._record_grade(t_abs, ctx, passed=passed, failure_reasons=reasons, telemetry=tel, extra=extra_det)
+            self._record_grade(
+                t_abs,
+                ctx,
+                passed=passed,
+                failure_reasons=reasons,
+                stop_reason=stop_reason,
+                completed_cleanly=completed_cleanly,
+                telemetry=tel,
+                extra=extra_det,
+            )
             return CaseResult(
                 track=self.track,
                 track_version=TRACK_VERSIONS["vision"],
@@ -549,9 +632,11 @@ class VisionCase:
                 checks_passed=1 if passed else 0,
                 checks_total=1,
                 steps=1,
+                stop_reason=stop_reason,
+                completed_cleanly=completed_cleanly,
                 transcript_path=t_rel,
                 telemetry=tel,
-                details={"failure_reasons": reasons, **extra_det},
+                details={"failure_reasons": reasons, "completed_cleanly": completed_cleanly, **extra_det},
             )
 
         if self.case_id == "campaign_reshoot_detector":
@@ -596,9 +681,22 @@ class VisionCase:
             except InfraError as exc:
                 return self._infra_err(ctx, exc, t_abs=t_abs, t_rel=t_rel)
             self._record_turn(t_abs, ctx, step=1, prompt=prompt, image_paths=img_names, resp=resp)
+            stop_reason, completed_cleanly = _merge_stop_reasons([resp])
             passed, reasons = grade_campaign_reshoot_detector(resp.content)
+            if not completed_cleanly:
+                passed = False
+                if stop_reason not in reasons:
+                    reasons = [stop_reason, *reasons]
             tel = resp.telemetry.to_dict()
-            self._record_grade(t_abs, ctx, passed=passed, failure_reasons=reasons, telemetry=tel)
+            self._record_grade(
+                t_abs,
+                ctx,
+                passed=passed,
+                failure_reasons=reasons,
+                stop_reason=stop_reason,
+                completed_cleanly=completed_cleanly,
+                telemetry=tel,
+            )
             return CaseResult(
                 track=self.track,
                 track_version=TRACK_VERSIONS["vision"],
@@ -611,9 +709,11 @@ class VisionCase:
                 checks_passed=1 if passed else 0,
                 checks_total=1,
                 steps=1,
+                stop_reason=stop_reason,
+                completed_cleanly=completed_cleanly,
                 transcript_path=t_rel,
                 telemetry=tel,
-                details={"failure_reasons": reasons},
+                details={"failure_reasons": reasons, "completed_cleanly": completed_cleanly},
             )
 
         if self.case_id == "dense_12tile_defect_and_feature_audit":
@@ -649,9 +749,22 @@ class VisionCase:
             except InfraError as exc:
                 return self._infra_err(ctx, exc, t_abs=t_abs, t_rel=t_rel)
             self._record_turn(t_abs, ctx, step=1, prompt=prompt, image_paths=img_names, resp=resp)
+            stop_reason, completed_cleanly = _merge_stop_reasons([resp])
             passed, reasons = grade_dense_12tile_defect_and_feature_audit(resp.content)
+            if not completed_cleanly:
+                passed = False
+                if stop_reason not in reasons:
+                    reasons = [stop_reason, *reasons]
             tel = resp.telemetry.to_dict()
-            self._record_grade(t_abs, ctx, passed=passed, failure_reasons=reasons, telemetry=tel)
+            self._record_grade(
+                t_abs,
+                ctx,
+                passed=passed,
+                failure_reasons=reasons,
+                stop_reason=stop_reason,
+                completed_cleanly=completed_cleanly,
+                telemetry=tel,
+            )
             return CaseResult(
                 track=self.track,
                 track_version=TRACK_VERSIONS["vision"],
@@ -664,9 +777,11 @@ class VisionCase:
                 checks_passed=1 if passed else 0,
                 checks_total=1,
                 steps=1,
+                stop_reason=stop_reason,
+                completed_cleanly=completed_cleanly,
                 transcript_path=t_rel,
                 telemetry=tel,
-                details={"failure_reasons": reasons},
+                details={"failure_reasons": reasons, "completed_cleanly": completed_cleanly},
             )
 
         if self.case_id == "pro_vs_phone_photo_quality":
@@ -691,9 +806,22 @@ class VisionCase:
             except InfraError as exc:
                 return self._infra_err(ctx, exc, t_abs=t_abs, t_rel=t_rel)
             self._record_turn(t_abs, ctx, step=1, prompt=prompt, image_paths=img_names, resp=resp)
+            stop_reason, completed_cleanly = _merge_stop_reasons([resp])
             passed, reasons = grade_pro_vs_phone_photo_quality(resp.content)
+            if not completed_cleanly:
+                passed = False
+                if stop_reason not in reasons:
+                    reasons = [stop_reason, *reasons]
             tel = resp.telemetry.to_dict()
-            self._record_grade(t_abs, ctx, passed=passed, failure_reasons=reasons, telemetry=tel)
+            self._record_grade(
+                t_abs,
+                ctx,
+                passed=passed,
+                failure_reasons=reasons,
+                stop_reason=stop_reason,
+                completed_cleanly=completed_cleanly,
+                telemetry=tel,
+            )
             return CaseResult(
                 track=self.track,
                 track_version=TRACK_VERSIONS["vision"],
@@ -706,15 +834,18 @@ class VisionCase:
                 checks_passed=1 if passed else 0,
                 checks_total=1,
                 steps=1,
+                stop_reason=stop_reason,
+                completed_cleanly=completed_cleanly,
                 transcript_path=t_rel,
                 telemetry=tel,
-                details={"failure_reasons": reasons},
+                details={"failure_reasons": reasons, "completed_cleanly": completed_cleanly},
             )
 
         raise ValueError(f"Unknown property vision case: {self.case_id}")
 
     def _run_web_case(self, client: OpenAICompatClient, ctx: RunContext) -> CaseResult:
         extra_body = ctx.extra.get("extra_body")
+        coord_space = _resolve_cua_coords(ctx)
         t_abs, t_rel = resolve_transcript_path(ctx, self.track, self.case_id)
 
         if self.case_id == "cua_modal_dismiss_and_filter":
@@ -722,25 +853,41 @@ class VisionCase:
             if not meta_p.is_file():
                 return self._skipped(ctx, "missing_web_fixtures")
             meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            viewport = list(meta.get("viewport") or [1440, 900])
             img_ref = f"fixtures/vision/web/{meta['image']}"
             png = (self.web_dir / meta["image"]).read_bytes()
+            coord_spec = _cua_coord_prompt_clause(viewport, coord_space)
             prompt = (
                 "A blocking newsletter modal is preventing interaction with the filter bar underneath. "
-                "Return normalized click coordinates on a 0 to 1000 scale where (0, 0) is the top-left corner and (1000, 1000) is the bottom-right corner "
+                f"Return click coordinates using {coord_spec} "
                 'to DISMISS the modal (do NOT subscribe and do NOT click behind the backdrop), as strict JSON: {"x": int, "y": int}.'
             )
             append_transcript_record(
                 t_abs,
-                {"event": "start", "track": self.track, "case_id": self.case_id, "repeat": ctx.repeat, "family": "web", "image_paths": [img_ref]},
+                {"event": "start", "track": self.track, "case_id": self.case_id, "repeat": ctx.repeat, "family": "web", "coord_space": coord_space, "image_paths": [img_ref]},
             )
             try:
                 resp = client.chat([_vision_user_message(prompt, [png])], temperature=ctx.temperature, seed=ctx.seed, extra_body=extra_body)
             except InfraError as exc:
                 return self._infra_err(ctx, exc, t_abs=t_abs, t_rel=t_rel)
             self._record_turn(t_abs, ctx, step=1, prompt=prompt, image_paths=[img_ref], resp=resp)
-            passed, reasons, det = grade_cua_modal_dismiss(resp.content, meta)
+            stop_reason, completed_cleanly = _merge_stop_reasons([resp])
+            passed, reasons, det = grade_cua_modal_dismiss(resp.content, meta, coord_space=coord_space)
+            if not completed_cleanly:
+                passed = False
+                if stop_reason not in reasons:
+                    reasons = [stop_reason, *reasons]
             tel = resp.telemetry.to_dict()
-            self._record_grade(t_abs, ctx, passed=passed, failure_reasons=reasons, telemetry=tel, extra=det)
+            self._record_grade(
+                t_abs,
+                ctx,
+                passed=passed,
+                failure_reasons=reasons,
+                stop_reason=stop_reason,
+                completed_cleanly=completed_cleanly,
+                telemetry=tel,
+                extra=det,
+            )
             return CaseResult(
                 track=self.track,
                 track_version=TRACK_VERSIONS["vision"],
@@ -753,9 +900,11 @@ class VisionCase:
                 checks_passed=1 if passed else 0,
                 checks_total=1,
                 steps=1,
+                stop_reason=stop_reason,
+                completed_cleanly=completed_cleanly,
                 transcript_path=t_rel,
                 telemetry=tel,
-                details={"failure_reasons": reasons, **det},
+                details={"failure_reasons": reasons, "completed_cleanly": completed_cleanly, **det},
             )
 
         if self.case_id == "cua_dense_table_row_action":
@@ -763,24 +912,40 @@ class VisionCase:
             if not meta_p.is_file():
                 return self._skipped(ctx, "missing_web_fixtures")
             meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            viewport = list(meta.get("viewport") or [1440, 900])
             img_ref = f"fixtures/vision/web/{meta['image']}"
             png = (self.web_dir / meta["image"]).read_bytes()
+            coord_spec = _cua_coord_prompt_clause(viewport, coord_space)
             prompt = (
-                'Return normalized click coordinates on a 0 to 1000 scale where (0, 0) is top-left and (1000, 1000) is bottom-right '
+                f"Return click coordinates using {coord_spec} "
                 'to click the "History" button specifically for row #14 ("742 Oakridge Ct"), as strict JSON: {"x": int, "y": int}.'
             )
             append_transcript_record(
                 t_abs,
-                {"event": "start", "track": self.track, "case_id": self.case_id, "repeat": ctx.repeat, "family": "web", "image_paths": [img_ref]},
+                {"event": "start", "track": self.track, "case_id": self.case_id, "repeat": ctx.repeat, "family": "web", "coord_space": coord_space, "image_paths": [img_ref]},
             )
             try:
                 resp = client.chat([_vision_user_message(prompt, [png])], temperature=ctx.temperature, seed=ctx.seed, extra_body=extra_body)
             except InfraError as exc:
                 return self._infra_err(ctx, exc, t_abs=t_abs, t_rel=t_rel)
             self._record_turn(t_abs, ctx, step=1, prompt=prompt, image_paths=[img_ref], resp=resp)
-            passed, reasons, det = grade_cua_dense_table_row_action(resp.content, meta)
+            stop_reason, completed_cleanly = _merge_stop_reasons([resp])
+            passed, reasons, det = grade_cua_dense_table_row_action(resp.content, meta, coord_space=coord_space)
+            if not completed_cleanly:
+                passed = False
+                if stop_reason not in reasons:
+                    reasons = [stop_reason, *reasons]
             tel = resp.telemetry.to_dict()
-            self._record_grade(t_abs, ctx, passed=passed, failure_reasons=reasons, telemetry=tel, extra=det)
+            self._record_grade(
+                t_abs,
+                ctx,
+                passed=passed,
+                failure_reasons=reasons,
+                stop_reason=stop_reason,
+                completed_cleanly=completed_cleanly,
+                telemetry=tel,
+                extra=det,
+            )
             return CaseResult(
                 track=self.track,
                 track_version=TRACK_VERSIONS["vision"],
@@ -793,9 +958,11 @@ class VisionCase:
                 checks_passed=1 if passed else 0,
                 checks_total=1,
                 steps=1,
+                stop_reason=stop_reason,
+                completed_cleanly=completed_cleanly,
                 transcript_path=t_rel,
                 telemetry=tel,
-                details={"failure_reasons": reasons, **det},
+                details={"failure_reasons": reasons, "completed_cleanly": completed_cleanly, **det},
             )
 
         if self.case_id == "cua_multistep_browser_flow":
@@ -808,7 +975,7 @@ class VisionCase:
             screens = [(self.web_dir / fname).read_bytes() for fname in meta["screens"]]
             append_transcript_record(
                 t_abs,
-                {"event": "start", "track": self.track, "case_id": self.case_id, "repeat": ctx.repeat, "family": "web", "image_paths": screen_refs},
+                {"event": "start", "track": self.track, "case_id": self.case_id, "repeat": ctx.repeat, "family": "web", "coord_space": coord_space, "image_paths": screen_refs},
             )
 
             checks_passed = 0
@@ -816,8 +983,10 @@ class VisionCase:
             trajectory: list[dict[str, Any]] = []
             last_tel: dict[str, Any] = {}
             steps_run = 0
+            flow_stop_reason = "completed"
+            flow_clean = True
 
-            coord_spec = "normalized 0 to 1000 coordinates where (0, 0) is top-left and (1000, 1000) is bottom-right"
+            coord_spec = _cua_coord_prompt_clause(viewport, coord_space)
             click_steps = [
                 (
                     screens[0],
@@ -850,17 +1019,32 @@ class VisionCase:
                     return self._infra_err(ctx, exc, steps=steps_run, t_abs=t_abs, t_rel=t_rel)
                 self._record_turn(t_abs, ctx, step=steps_run, prompt=prompt, image_paths=[img_ref], resp=resp, label=label)
                 last_tel = resp.telemetry.to_dict()
+                step_stop, step_clean = classify_response_stop_reason(resp)
+                if not step_clean:
+                    flow_stop_reason = step_stop
+                    flow_clean = False
                 ok_xy, x, y = _extract_xy(resp.content)
                 hit = (
-                    ok_xy
-                    and 0.0 <= x <= 1000.0
-                    and 0.0 <= y <= 1000.0
-                    and any(_point_in_norm_box(x, y, b, viewport) for b in valid_boxes)
+                    step_clean
+                    and ok_xy
+                    and _coords_in_bounds(x, y, viewport, coord_space)
+                    and any(_point_in_box(x, y, b, viewport, coord_space=coord_space) for b in valid_boxes)
                 )
                 trajectory.append({"step": label, "x": x if ok_xy else None, "y": y if ok_xy else None, "hit": hit})
                 if not hit:
+                    if not step_clean and step_stop not in reasons:
+                        reasons.append(step_stop)
                     reasons.append(f"missed_{label}")
-                    self._record_grade(t_abs, ctx, passed=False, failure_reasons=reasons, telemetry=last_tel, extra={"trajectory": trajectory})
+                    self._record_grade(
+                        t_abs,
+                        ctx,
+                        passed=False,
+                        failure_reasons=reasons,
+                        stop_reason=flow_stop_reason,
+                        completed_cleanly=flow_clean,
+                        telemetry=last_tel,
+                        extra={"trajectory": trajectory, "coord_space": coord_space},
+                    )
                     return CaseResult(
                         track=self.track,
                         track_version=TRACK_VERSIONS["vision"],
@@ -873,9 +1057,11 @@ class VisionCase:
                         checks_passed=checks_passed,
                         checks_total=4,
                         steps=steps_run,
+                        stop_reason=flow_stop_reason,
+                        completed_cleanly=flow_clean,
                         transcript_path=t_rel,
                         telemetry=last_tel,
-                        details={"failure_reasons": reasons, "trajectory": trajectory},
+                        details={"failure_reasons": reasons, "trajectory": trajectory, "coord_space": coord_space, "completed_cleanly": flow_clean},
                     )
                 checks_passed += 1
 
@@ -890,13 +1076,27 @@ class VisionCase:
                 return self._infra_err(ctx, exc, steps=steps_run, t_abs=t_abs, t_rel=t_rel)
             self._record_turn(t_abs, ctx, step=steps_run, prompt=s4_prompt, image_paths=[screen_refs[3]], resp=resp4, label="screen4_extract_json")
             last_tel = resp4.telemetry.to_dict()
+            s4_stop, s4_clean = classify_response_stop_reason(resp4)
+            if not s4_clean:
+                flow_stop_reason = s4_stop
+                flow_clean = False
+                reasons.append(s4_stop)
             ok4, r4 = grade_cua_flow_final_json(resp4.content, meta["expected_final_json"])
-            if ok4:
+            if ok4 and s4_clean:
                 checks_passed += 1
             else:
                 reasons.extend(r4)
-            passed = checks_passed == 4
-            self._record_grade(t_abs, ctx, passed=passed, failure_reasons=reasons, telemetry=last_tel, extra={"trajectory": trajectory})
+            passed = checks_passed == 4 and flow_clean
+            self._record_grade(
+                t_abs,
+                ctx,
+                passed=passed,
+                failure_reasons=reasons,
+                stop_reason=flow_stop_reason,
+                completed_cleanly=flow_clean,
+                telemetry=last_tel,
+                extra={"trajectory": trajectory, "coord_space": coord_space},
+            )
             return CaseResult(
                 track=self.track,
                 track_version=TRACK_VERSIONS["vision"],
@@ -909,9 +1109,11 @@ class VisionCase:
                 checks_passed=checks_passed,
                 checks_total=4,
                 steps=steps_run,
+                stop_reason=flow_stop_reason,
+                completed_cleanly=flow_clean,
                 transcript_path=t_rel,
                 telemetry=last_tel,
-                details={"failure_reasons": reasons, "trajectory": trajectory},
+                details={"failure_reasons": reasons, "trajectory": trajectory, "coord_space": coord_space, "completed_cleanly": flow_clean},
             )
 
         if self.case_id == "web_25row_portal_table_ocr":
@@ -935,9 +1137,22 @@ class VisionCase:
             except InfraError as exc:
                 return self._infra_err(ctx, exc, t_abs=t_abs, t_rel=t_rel)
             self._record_turn(t_abs, ctx, step=1, prompt=prompt, image_paths=[img_ref], resp=resp)
+            stop_reason, completed_cleanly = _merge_stop_reasons([resp])
             passed, reasons = grade_web_25row_portal_table_ocr(resp.content, meta["expected_pending_price_cuts"])
+            if not completed_cleanly:
+                passed = False
+                if stop_reason not in reasons:
+                    reasons = [stop_reason, *reasons]
             tel = resp.telemetry.to_dict()
-            self._record_grade(t_abs, ctx, passed=passed, failure_reasons=reasons, telemetry=tel)
+            self._record_grade(
+                t_abs,
+                ctx,
+                passed=passed,
+                failure_reasons=reasons,
+                stop_reason=stop_reason,
+                completed_cleanly=completed_cleanly,
+                telemetry=tel,
+            )
             return CaseResult(
                 track=self.track,
                 track_version=TRACK_VERSIONS["vision"],
@@ -950,9 +1165,11 @@ class VisionCase:
                 checks_passed=1 if passed else 0,
                 checks_total=1,
                 steps=1,
+                stop_reason=stop_reason,
+                completed_cleanly=completed_cleanly,
                 transcript_path=t_rel,
                 telemetry=tel,
-                details={"failure_reasons": reasons},
+                details={"failure_reasons": reasons, "completed_cleanly": completed_cleanly},
             )
 
         if self.case_id == "web_1440p_subtle_diff":
@@ -979,9 +1196,22 @@ class VisionCase:
             except InfraError as exc:
                 return self._infra_err(ctx, exc, t_abs=t_abs, t_rel=t_rel)
             self._record_turn(t_abs, ctx, step=1, prompt=prompt, image_paths=img_refs, resp=resp)
+            stop_reason, completed_cleanly = _merge_stop_reasons([resp])
             passed, reasons = grade_web_1440p_subtle_diff(resp.content, meta["expected_changes"])
+            if not completed_cleanly:
+                passed = False
+                if stop_reason not in reasons:
+                    reasons = [stop_reason, *reasons]
             tel = resp.telemetry.to_dict()
-            self._record_grade(t_abs, ctx, passed=passed, failure_reasons=reasons, telemetry=tel)
+            self._record_grade(
+                t_abs,
+                ctx,
+                passed=passed,
+                failure_reasons=reasons,
+                stop_reason=stop_reason,
+                completed_cleanly=completed_cleanly,
+                telemetry=tel,
+            )
             return CaseResult(
                 track=self.track,
                 track_version=TRACK_VERSIONS["vision"],
@@ -994,9 +1224,11 @@ class VisionCase:
                 checks_passed=1 if passed else 0,
                 checks_total=1,
                 steps=1,
+                stop_reason=stop_reason,
+                completed_cleanly=completed_cleanly,
                 transcript_path=t_rel,
                 telemetry=tel,
-                details={"failure_reasons": reasons},
+                details={"failure_reasons": reasons, "completed_cleanly": completed_cleanly},
             )
 
         raise ValueError(f"Unknown web vision case: {self.case_id}")

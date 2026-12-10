@@ -132,6 +132,7 @@ class RunMetadata:
     kv_quant: str = "unspecified"
     spec_decode: str = "none"
     reasoning_effort: str = "default"
+    cua_coords: str = "norm1000"
     tp: int = 1
     context_window: int = 0
     sampling: dict[str, Any] = field(default_factory=dict)

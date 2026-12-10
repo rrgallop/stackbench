@@ -6,7 +6,12 @@ from typing import Any
 import httpx
 import pytest
 
-from stackbench.client import InfraError, OpenAICompatClient, detect_markup_leaks
+from stackbench.client import (
+    InfraError,
+    OpenAICompatClient,
+    classify_response_stop_reason,
+    detect_markup_leaks,
+)
 
 
 def _sse_body(chunks: list[dict[str, Any]]) -> bytes:
@@ -171,3 +176,38 @@ def test_detect_markup_leaks_clean_vs_leaked() -> None:
     assert detect_markup_leaks("Normal prose with <code>x</code>.") == []
     assert detect_markup_leaks("Leak <function_call>x</function_call>") != []
     assert detect_markup_leaks("Special <|call_start|> token") != []
+
+
+def test_incomplete_sse_eof_with_reasoning_flags_stream_eof_incomplete() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        chunk = {"choices": [{"delta": {"reasoning_content": "still thinking..."}, "finish_reason": None}]}
+        return httpx.Response(
+            200,
+            content=f"data: {json.dumps(chunk)}\n\n".encode(),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    client = OpenAICompatClient(
+        base_url="http://localhost:8000/v1",
+        model="test-model",
+        transport=httpx.MockTransport(handler),
+    )
+    resp = client.chat([{"role": "user", "content": "hi"}])
+    assert resp.telemetry.finish_reason == "stream_eof_incomplete"
+    assert resp.telemetry.error_type == "stream_eof_incomplete"
+    stop_reason, clean = classify_response_stop_reason(resp)
+    assert stop_reason == "stream_eof_incomplete"
+    assert clean is False
+
+
+def test_empty_sse_eof_without_done_raises_infra_error() -> None:
+    client = OpenAICompatClient(
+        base_url="http://localhost:8000/v1",
+        model="test-model",
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(200, content=b"", headers={"content-type": "text/event-stream"})
+        ),
+    )
+    with pytest.raises(InfraError) as exc_info:
+        client.chat([{"role": "user", "content": "hi"}])
+    assert exc_info.value.error_type == "stream_error"

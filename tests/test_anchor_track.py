@@ -191,3 +191,19 @@ def test_polyglot_concurrent_workers_and_transcript(tmp_path: Path) -> None:
     ]
     assert len([r for r in tx_lines if r.get("event") == "step"]) == 2
     assert tx_lines[-1]["event"] == "grade" and tx_lines[-1]["passed"] is True
+
+
+def test_anchor_check_rejects_broken_javac_stub(monkeypatch) -> None:
+    import subprocess
+
+    from stackbench.tracks.anchor import adapters
+
+    monkeypatch.setattr(adapters.shutil, "which", lambda name: f"/usr/bin/{name}" if name == "javac" else None)
+
+    def _fake_run(cmd, **_kwargs):
+        return subprocess.CompletedProcess(cmd, returncode=1, stdout="", stderr="Unable to locate a Java Runtime.")
+
+    monkeypatch.setattr(adapters.subprocess, "run", _fake_run)
+    env = check_anchor_environment()
+    assert env["available"]["javac"] is False
+    assert "java" not in env["available_languages"]
