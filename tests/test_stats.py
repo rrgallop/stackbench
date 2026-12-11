@@ -120,3 +120,97 @@ def test_compare_runs_warns_on_version_mismatch() -> None:
     md = format_comparison_markdown(comp)
     assert "Version Warnings" in md
     assert "overall" in md
+
+
+def test_compare_runs_includes_overlap_and_sessions_tables() -> None:
+    meta_a = {"run_id": "a", "model": "m1", "suite_version": "0.3.0", "track_versions": {"perf": "2.0.0"}}
+    meta_b = {"run_id": "b", "model": "m2", "suite_version": "0.3.0", "track_versions": {"perf": "2.0.0"}}
+    rec_a = [
+        {
+            "track": "perf",
+            "case_id": "bot_overlap_32k_2active_1wake",
+            "status": "pass",
+            "passed": True,
+            "score": 1.0,
+            "telemetry": {"ttft_s": 55.0, "decode_tok_s": 24.0},
+            "details": {
+                "kind": "overlap",
+                "target_tokens": 32768,
+                "active_decoders": 2,
+                "waking_prefills": 1,
+                "wake_ttft_median_s": 55.0,
+                "wake_ttft_max_s": 55.0,
+                "active_overlap_decode_tok_s_median": 24.0,
+                "active_overlap_max_itl_s": 0.25,
+            },
+        },
+        {
+            "track": "perf",
+            "case_id": "bot_sessions_4x32k",
+            "status": "pass",
+            "passed": True,
+            "score": 1.0,
+            "telemetry": {"ttft_s": 0.3, "decode_tok_s": 35.0},
+            "details": {
+                "kind": "sessions",
+                "num_sessions": 4,
+                "session_tokens": 32768,
+                "rounds": 3,
+                "cold_wall_s": 60.0,
+                "cold_ttft_max_s": 58.0,
+                "resume_ttft_median_s": 0.30,
+                "resume_ttft_max_s": 34.0,
+                "eviction_suspects": 2,
+                "resume_turns_total": 8,
+            },
+        },
+    ]
+    rec_b = [
+        {
+            "track": "perf",
+            "case_id": "bot_overlap_32k_2active_1wake",
+            "status": "pass",
+            "passed": True,
+            "score": 1.0,
+            "telemetry": {"ttft_s": 8.2, "decode_tok_s": 41.0},
+            "details": {
+                "kind": "overlap",
+                "target_tokens": 32768,
+                "active_decoders": 2,
+                "waking_prefills": 1,
+                "wake_ttft_median_s": 8.2,
+                "wake_ttft_max_s": 8.2,
+                "active_overlap_decode_tok_s_median": 41.0,
+                "active_overlap_max_itl_s": 0.12,
+            },
+        },
+        {
+            "track": "perf",
+            "case_id": "bot_sessions_4x32k",
+            "status": "pass",
+            "passed": True,
+            "score": 1.0,
+            "telemetry": {"ttft_s": 0.2, "decode_tok_s": 40.0},
+            "details": {
+                "kind": "sessions",
+                "num_sessions": 4,
+                "session_tokens": 32768,
+                "rounds": 3,
+                "cold_wall_s": 30.0,
+                "cold_ttft_max_s": 28.0,
+                "resume_ttft_median_s": 0.20,
+                "resume_ttft_max_s": 0.40,
+                "eviction_suspects": 0,
+                "resume_turns_total": 8,
+            },
+        },
+    ]
+    comp = compare_runs(meta_a, rec_a, meta_b, rec_b)
+    assert len(comp["perf_overlap"]) == 1
+    assert len(comp["perf_sessions"]) == 1
+    md = format_comparison_markdown(comp)
+    assert "Perf Multi-Bot Overlap Contention" in md
+    assert "bot_overlap_32k_2active_1wake" in md
+    assert "Perf Multi-Bot Session Cache" in md
+    assert "2/8" in md
+    assert "0/8" in md

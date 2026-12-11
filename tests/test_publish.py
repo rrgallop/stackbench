@@ -72,6 +72,57 @@ def _write_fake_run(run_dir: Path, run_id: str, model: str, passed_count: int) -
             },
         }
     )
+    rows.append(
+        {
+            "track": "perf",
+            "case_id": "bot_overlap_32k_2active_1wake",
+            "repeat": 0,
+            "status": "pass",
+            "passed": True,
+            "score": 1.0,
+            "telemetry": {"ttft_s": 12.4, "decode_tok_s": 34.5, "max_itl_s": 0.22},
+            "details": {
+                "kind": "overlap",
+                "target_tokens": 32768,
+                "actual_prefill_prompt_tokens": 32700,
+                "active_decoders": 2,
+                "waking_prefills": 1,
+                "wake_ttft_median_s": 12.4,
+                "wake_ttft_max_s": 12.4,
+                "wake_prefill_tok_s_median": 2637.0,
+                "active_decode_tok_s_median": 55.0,
+                "active_overlap_decode_tok_s_median": 34.5,
+                "active_overlap_max_itl_s": 0.22,
+                "decoders_overlapping": 2,
+            },
+        }
+    )
+    rows.append(
+        {
+            "track": "perf",
+            "case_id": "bot_sessions_4x32k",
+            "repeat": 0,
+            "status": "pass",
+            "passed": True,
+            "score": 1.0,
+            "telemetry": {"ttft_s": 0.25, "decode_tok_s": 38.0},
+            "details": {
+                "kind": "sessions",
+                "num_sessions": 4,
+                "session_tokens": 32768,
+                "rounds": 3,
+                "total_active_prompt_tokens": 131072,
+                "cold_wall_s": 45.0,
+                "cold_ttft_max_s": 42.0,
+                "resume_wall_s_median": 4.2,
+                "resume_ttft_median_s": 0.25,
+                "resume_ttft_max_s": 0.45,
+                "resume_decode_tok_s_median": 38.0,
+                "eviction_suspects": 0,
+                "resume_turns_total": 8,
+            },
+        }
+    )
     (run_dir / "results.jsonl").write_text(
         "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
     )
@@ -107,6 +158,12 @@ def test_publish_bundle_and_cli(tmp_path: Path, capsys) -> None:
     assert bundle["charts"]["runs"][0]["perf"]["prefill"][0]["depth_decode_tokens"] == 256
     assert "Perf by Context Depth" in bundle["markdown"]
     assert "74.5" in bundle["markdown"]
+    assert "Perf Multi-Bot Overlap Contention" in bundle["markdown"]
+    assert "bot_overlap_32k_2active_1wake" in bundle["markdown"]
+    assert "Perf Multi-Bot Session Cache" in bundle["markdown"]
+    assert "bot_sessions_4x32k" in bundle["markdown"]
+    assert bundle["charts"]["runs"][0]["perf"]["overlap"][0]["active_overlap_decode_tok_s_median"] == 34.5
+    assert bundle["charts"]["runs"][0]["perf"]["sessions"][0]["eviction_suspects"] == 0
 
     rows = list(csv.DictReader(io.StringIO(bundle["csv"])))
     assert any(r["track"] == "overall" and r["model"] == "model-a" for r in rows)

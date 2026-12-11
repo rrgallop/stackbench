@@ -4,6 +4,7 @@ import json
 import os
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -72,6 +73,9 @@ class ChatResponse:
     tool_calls: list[ToolCall]
     telemetry: StepTelemetry
     raw_usage: dict[str, Any] = field(default_factory=dict)
+    started_at: float = 0.0
+    first_token_at: float | None = None
+    chunk_timestamps: list[float] = field(default_factory=list)
 
 
 def classify_response_stop_reason(resp: ChatResponse) -> tuple[str, bool]:
@@ -173,6 +177,7 @@ class OpenAICompatClient:
         seed: int | None = None,
         extra_body: dict[str, Any] | None = None,
         model: str | None = None,
+        on_first_token: Callable[[float], None] | None = None,
     ) -> ChatResponse:
         payload: dict[str, Any] = {
             "model": model or self.model,
@@ -204,21 +209,24 @@ class OpenAICompatClient:
                     declared_tool_names.add(fn["name"])
 
         try:
-            return self._stream_once(payload, messages, declared_tool_names)
+            return self._stream_once(payload, messages, declared_tool_names, on_first_token)
         except _StreamOptionsRejected:
             self._supports_stream_options = False
             payload.pop("stream_options", None)
-            return self._stream_once(payload, messages, declared_tool_names)
+            return self._stream_once(payload, messages, declared_tool_names, on_first_token)
 
     def _stream_once(
         self,
         payload: dict[str, Any],
         messages: list[dict[str, Any]],
         declared_tool_names: set[str],
+        on_first_token: Callable[[float], None] | None = None,
     ) -> ChatResponse:
         url = f"{self.base_url}/chat/completions"
         t_start = time.perf_counter()
         ttft_s: float | None = None
+        first_token_at: float | None = None
+        chunk_timestamps: list[float] = []
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
         tool_acc: dict[int, dict[str, str]] = {}
@@ -283,24 +291,23 @@ class OpenAICompatClient:
                             finish_reason = str(choice["finish_reason"])
                         delta = choice.get("delta") or {}
 
+                        frame_has_token = False
+
                         c_delta = delta.get("content")
                         if isinstance(c_delta, str) and c_delta:
-                            if ttft_s is None:
-                                ttft_s = time.perf_counter() - t_start
+                            frame_has_token = True
                             content_parts.append(c_delta)
 
                         r_delta = delta.get("reasoning_content")
                         if not isinstance(r_delta, str) or not r_delta:
                             r_delta = delta.get("reasoning")
                         if isinstance(r_delta, str) and r_delta:
-                            if ttft_s is None:
-                                ttft_s = time.perf_counter() - t_start
+                            frame_has_token = True
                             reasoning_parts.append(r_delta)
 
                         tc_deltas = delta.get("tool_calls")
                         if isinstance(tc_deltas, list) and tc_deltas:
-                            if ttft_s is None:
-                                ttft_s = time.perf_counter() - t_start
+                            frame_has_token = True
                             for tc in tc_deltas:
                                 idx = int(tc.get("index", 0))
                                 slot = tool_acc.setdefault(
@@ -313,6 +320,15 @@ class OpenAICompatClient:
                                     slot["name"] += str(fn["name"])
                                 if fn.get("arguments"):
                                     slot["arguments"] += str(fn["arguments"])
+
+                        if frame_has_token:
+                            now = time.perf_counter()
+                            chunk_timestamps.append(now)
+                            if first_token_at is None:
+                                first_token_at = now
+                                ttft_s = now - t_start
+                                if on_first_token is not None:
+                                    on_first_token(now)
         except _StreamOptionsRejected:
             raise
         except InfraError:
@@ -413,11 +429,23 @@ class OpenAICompatClient:
         if ttft_s is not None and ttft_s > 1e-6 and prompt_tokens > 0:
             prefill_tok_s = prompt_tokens / ttft_s
 
+        max_itl_s: float | None = None
+        p95_itl_s: float | None = None
+        if len(chunk_timestamps) >= 2:
+            gaps = sorted(
+                b - a for a, b in zip(chunk_timestamps, chunk_timestamps[1:], strict=False)
+            )
+            max_itl_s = gaps[-1]
+            p95_idx = min(len(gaps) - 1, max(0, int(0.95 * (len(gaps) - 1) + 0.999999)))
+            p95_itl_s = gaps[p95_idx]
+
         telemetry = StepTelemetry(
             ttft_s=ttft_s,
             total_s=total_s,
             decode_tok_s=decode_tok_s,
             prefill_tok_s=prefill_tok_s,
+            max_itl_s=max_itl_s,
+            p95_itl_s=p95_itl_s,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             reasoning_tokens=reasoning_tokens,
@@ -435,6 +463,9 @@ class OpenAICompatClient:
             tool_calls=tool_calls,
             telemetry=telemetry,
             raw_usage=raw_usage,
+            started_at=t_start,
+            first_token_at=first_token_at,
+            chunk_timestamps=chunk_timestamps,
         )
 
 

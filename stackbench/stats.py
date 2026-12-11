@@ -212,6 +212,54 @@ def _extract_prefill_by_case(records: list[dict[str, Any]]) -> dict[str, dict[st
     return out
 
 
+def _extract_overlap_by_case(records: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    for rec in records:
+        if rec.get("track") != "perf" or rec.get("status") != "pass":
+            continue
+        det = rec.get("details") or {}
+        if det.get("kind") != "overlap":
+            continue
+        cid = str(rec.get("case_id", ""))
+        out[cid] = {
+            "target_tokens": int(det.get("target_tokens") or 0),
+            "active_decoders": int(det.get("active_decoders") or 0),
+            "waking_prefills": int(det.get("waking_prefills") or 0),
+            "wake_ttft_median_s": det.get("wake_ttft_median_s"),
+            "wake_ttft_max_s": det.get("wake_ttft_max_s"),
+            "wake_prefill_tok_s_median": det.get("wake_prefill_tok_s_median"),
+            "active_overlap_decode_tok_s_median": det.get("active_overlap_decode_tok_s_median"),
+            "active_decode_tok_s_median": det.get("active_decode_tok_s_median"),
+            "active_overlap_max_itl_s": det.get("active_overlap_max_itl_s"),
+            "decoders_overlapping": det.get("decoders_overlapping"),
+        }
+    return out
+
+
+def _extract_sessions_by_case(records: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    for rec in records:
+        if rec.get("track") != "perf" or rec.get("status") != "pass":
+            continue
+        det = rec.get("details") or {}
+        if det.get("kind") != "sessions":
+            continue
+        cid = str(rec.get("case_id", ""))
+        out[cid] = {
+            "num_sessions": int(det.get("num_sessions") or 0),
+            "session_tokens": int(det.get("session_tokens") or 0),
+            "rounds": int(det.get("rounds") or 0),
+            "cold_wall_s": det.get("cold_wall_s"),
+            "cold_ttft_max_s": det.get("cold_ttft_max_s"),
+            "resume_ttft_median_s": det.get("resume_ttft_median_s"),
+            "resume_ttft_max_s": det.get("resume_ttft_max_s"),
+            "resume_decode_tok_s_median": det.get("resume_decode_tok_s_median"),
+            "eviction_suspects": det.get("eviction_suspects"),
+            "resume_turns_total": det.get("resume_turns_total"),
+        }
+    return out
+
+
 def compare_runs(
     meta_a: dict[str, Any],
     records_a: list[dict[str, Any]],
@@ -266,6 +314,36 @@ def compare_runs(
         for cid in all_prefill_ids
     ]
 
+    overlap_a = _extract_overlap_by_case(records_a)
+    overlap_b = _extract_overlap_by_case(records_b)
+    all_overlap_ids = sorted(
+        set(overlap_a) | set(overlap_b),
+        key=lambda cid: (
+            int((overlap_a.get(cid) or overlap_b.get(cid) or {}).get("target_tokens") or 0),
+            int((overlap_a.get(cid) or overlap_b.get(cid) or {}).get("waking_prefills") or 0),
+            cid,
+        ),
+    )
+    perf_overlap = [
+        {"case_id": cid, "a": overlap_a.get(cid), "b": overlap_b.get(cid)}
+        for cid in all_overlap_ids
+    ]
+
+    sessions_a = _extract_sessions_by_case(records_a)
+    sessions_b = _extract_sessions_by_case(records_b)
+    all_session_ids = sorted(
+        set(sessions_a) | set(sessions_b),
+        key=lambda cid: (
+            int((sessions_a.get(cid) or sessions_b.get(cid) or {}).get("num_sessions") or 0),
+            int((sessions_a.get(cid) or sessions_b.get(cid) or {}).get("session_tokens") or 0),
+            cid,
+        ),
+    )
+    perf_sessions = [
+        {"case_id": cid, "a": sessions_a.get(cid), "b": sessions_b.get(cid)}
+        for cid in all_session_ids
+    ]
+
     return {
         "run_a": {
             "run_id": meta_a.get("run_id", "run_a"),
@@ -282,6 +360,8 @@ def compare_runs(
         "tracks": track_comparisons,
         "agent_severity": agent_sev_comparisons,
         "perf_prefill": perf_prefill,
+        "perf_overlap": perf_overlap,
+        "perf_sessions": perf_sessions,
     }
 
 
@@ -370,6 +450,70 @@ def format_comparison_markdown(comp: dict[str, Any]) -> str:
             b_dec = f"{b_dt} ({b_dn})" if b_dn is not None else b_dt
             lines.append(f"| {item['case_id']} | {a_ct} | {b_ct} | {a_wt} | {b_wt} | {a_dec} | {b_dec} |")
 
+    perf_overlap = comp.get("perf_overlap") or []
+    if perf_overlap:
+        lines.extend(
+            [
+                "",
+                "## Perf Multi-Bot Overlap Contention",
+                "",
+                "| Case | A Wake TTFT (s) | B Wake TTFT (s) | A Overlap Decode tok/s | B Overlap Decode tok/s | A Max ITL (s) | B Max ITL (s) |",
+                "|---|---|---|---|---|---|---|",
+            ]
+        )
+        for item in perf_overlap:
+            oa = item.get("a") or {}
+            ob = item.get("b") or {}
+            a_wt = _fmt_opt_float(oa.get("wake_ttft_median_s"))
+            b_wt = _fmt_opt_float(ob.get("wake_ttft_median_s"))
+            a_od = _fmt_opt_float(
+                oa.get("active_overlap_decode_tok_s_median")
+                if oa.get("active_overlap_decode_tok_s_median") is not None
+                else oa.get("active_decode_tok_s_median")
+            )
+            b_od = _fmt_opt_float(
+                ob.get("active_overlap_decode_tok_s_median")
+                if ob.get("active_overlap_decode_tok_s_median") is not None
+                else ob.get("active_decode_tok_s_median")
+            )
+            a_itl = _fmt_opt_float(oa.get("active_overlap_max_itl_s"), decimals=2)
+            b_itl = _fmt_opt_float(ob.get("active_overlap_max_itl_s"), decimals=2)
+            lines.append(
+                f"| {item['case_id']} | {a_wt} | {b_wt} | {a_od} | {b_od} | {a_itl} | {b_itl} |"
+            )
+
+    perf_sessions = comp.get("perf_sessions") or []
+    if perf_sessions:
+        lines.extend(
+            [
+                "",
+                "## Perf Multi-Bot Session Cache",
+                "",
+                "| Case | A Cold Max TTFT (s) | B Cold Max TTFT (s) | A Resume TTFT med/max (s) | B Resume TTFT med/max (s) | A Evictions | B Evictions |",
+                "|---|---|---|---|---|---|---|",
+            ]
+        )
+        for item in perf_sessions:
+            sa = item.get("a") or {}
+            sb = item.get("b") or {}
+            a_cm = _fmt_opt_float(sa.get("cold_ttft_max_s"))
+            b_cm = _fmt_opt_float(sb.get("cold_ttft_max_s"))
+            a_rm = f"{_fmt_opt_float(sa.get('resume_ttft_median_s'), decimals=2)} / {_fmt_opt_float(sa.get('resume_ttft_max_s'), decimals=2)}"
+            b_rm = f"{_fmt_opt_float(sb.get('resume_ttft_median_s'), decimals=2)} / {_fmt_opt_float(sb.get('resume_ttft_max_s'), decimals=2)}"
+            a_ev = (
+                f"{sa.get('eviction_suspects')}/{sa.get('resume_turns_total')}"
+                if sa.get("resume_turns_total") is not None
+                else "n/a"
+            )
+            b_ev = (
+                f"{sb.get('eviction_suspects')}/{sb.get('resume_turns_total')}"
+                if sb.get("resume_turns_total") is not None
+                else "n/a"
+            )
+            lines.append(
+                f"| {item['case_id']} | {a_cm} | {b_cm} | {a_rm} | {b_rm} | {a_ev} | {b_ev} |"
+            )
+
     return "\n".join(lines) + "\n"
 
 
@@ -382,7 +526,7 @@ def _fmt_rate_ci(g: dict[str, Any]) -> str:
     return f"{rate:.1f}% ({g['passed']}/{total}, [{lo * 100.0:.1f}%, {hi * 100.0:.1f}%])"
 
 
-def _fmt_opt_float(val: Any) -> str:
+def _fmt_opt_float(val: Any, decimals: int = 1) -> str:
     if isinstance(val, (int, float)):
-        return f"{val:.1f}"
+        return f"{val:.{decimals}f}"
     return "n/a"

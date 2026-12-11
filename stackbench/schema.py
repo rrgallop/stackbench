@@ -148,6 +148,8 @@ class StepTelemetry:
     total_s: float = 0.0
     decode_tok_s: float | None = None
     prefill_tok_s: float | None = None
+    max_itl_s: float | None = None
+    p95_itl_s: float | None = None
     prompt_tokens: int = 0
     completion_tokens: int = 0
     reasoning_tokens: int = 0

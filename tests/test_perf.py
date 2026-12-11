@@ -10,7 +10,9 @@ import httpx
 from stackbench.client import OpenAICompatClient
 from stackbench.packs import RunContext
 from stackbench.tracks.perf import (
+    BotOverlapContentionCase,
     DecodeConcurrencyCase,
+    MultiSessionCacheCase,
     PrefillCurveCase,
     build_perf_cases,
     generate_nonrepeating_prefix,
@@ -154,8 +156,175 @@ def test_decode_concurrency_case() -> None:
     assert res.telemetry["completion_tokens"] == 400
 
 
+def _streaming_sse_response(
+    chunks_text: list[str],
+    prompt_tokens: int,
+    completion_tokens: int,
+    *,
+    ttft_delay_s: float = 0.0,
+    chunk_delay_s: float = 0.0,
+) -> httpx.Response:
+    class _DelayedStream(httpx.SyncByteStream):
+        def __iter__(self):
+            if ttft_delay_s > 0:
+                time.sleep(ttft_delay_s)
+            for idx, piece in enumerate(chunks_text):
+                if idx > 0 and chunk_delay_s > 0:
+                    time.sleep(chunk_delay_s)
+                fr = "stop" if idx == len(chunks_text) - 1 else None
+                frame = {"choices": [{"delta": {"content": piece}, "finish_reason": fr}]}
+                yield f"data: {json.dumps(frame)}\n\n".encode()
+            usage = {
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                },
+            }
+            yield f"data: {json.dumps(usage)}\n\n".encode()
+            yield b"data: [DONE]\n\n"
+
+    return httpx.Response(
+        200,
+        stream=_DelayedStream(),
+        headers={"content-type": "text/event-stream"},
+    )
+
+
+def test_bot_overlap_contention_case_measures_overlap_window(tmp_path) -> None:
+    lock = threading.Lock()
+    seen_roles: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        sys_msg = payload["messages"][0]["content"]
+        if "Active Bot" in sys_msg:
+            with lock:
+                seen_roles.append("active")
+            return _streaming_sse_response(
+                [f"tok{i} " for i in range(8)],
+                prompt_tokens=120,
+                completion_tokens=8,
+                ttft_delay_s=0.005,
+                chunk_delay_s=0.015,
+            )
+        with lock:
+            seen_roles.append("wake")
+        return _streaming_sse_response(
+            ["Summary ", "done."],
+            prompt_tokens=1024,
+            completion_tokens=16,
+            ttft_delay_s=0.04,
+            chunk_delay_s=0.002,
+        )
+
+    client = OpenAICompatClient(
+        base_url="http://localhost:8000/v1",
+        model="m",
+        transport=httpx.MockTransport(handler),
+    )
+    tdir = tmp_path / "transcripts"
+    case = BotOverlapContentionCase(
+        cold_prompt_tokens=1024,
+        active_decoders=2,
+        waking_prefills=2,
+        decoder_max_tokens=128,
+        wake_max_tokens=32,
+        settle_s=0.01,
+    )
+    res = case.run(client, RunContext(repeat=0, seed=None, extra={"transcripts_dir": str(tdir)}))
+
+    assert res.status == "pass"
+    assert res.steps == 4
+    assert seen_roles.count("active") == 2
+    assert seen_roles.count("wake") == 2
+    assert res.details["kind"] == "overlap"
+    assert res.details["workload"] == "multi_bot_handoff"
+    assert res.details["decoders_overlapping"] == 2
+    assert res.details["wake_ttft_median_s"] >= 0.03
+    assert res.details["active_overlap_decode_tok_s_median"] is not None
+    assert res.details["active_overlap_max_itl_s"] is not None
+    assert res.details["active_overlap_max_itl_s"] >= 0.01
+    assert res.telemetry["max_itl_s"] is not None
+    tx_file = tdir / "perf__bot_overlap_1k_2active_2wake_r0.jsonl"
+    assert tx_file.is_file()
+
+
+def test_bot_overlap_skips_when_exceeds_context_window() -> None:
+    client = OpenAICompatClient(
+        base_url="http://localhost:8000/v1",
+        model="m",
+        transport=httpx.MockTransport(lambda _req: _sse_response("OK", 10, 1)),
+    )
+    case = BotOverlapContentionCase(cold_prompt_tokens=131_072, active_decoders=3, waking_prefills=1)
+    res = case.run(client, RunContext(repeat=0, seed=None, extra={"context_window": 65_536}))
+    assert res.status == "skipped"
+    assert res.error == "exceeds_context_window"
+
+
+def test_multi_session_cache_case_preserves_prefix_and_flags_eviction(tmp_path) -> None:
+    lock = threading.Lock()
+    history_lengths: list[int] = []
+    seen_prefixes: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        msgs = payload["messages"]
+        sys_msg = msgs[0]["content"]
+        first_user = msgs[1]["content"]
+        with lock:
+            history_lengths.append(len(msgs))
+            if sys_msg in seen_prefixes:
+                assert seen_prefixes[sys_msg] == first_user
+            else:
+                seen_prefixes[sys_msg] = first_user
+
+        is_cold = len(msgs) == 2
+        if is_cold:
+            ttft = 0.04
+        elif "Bot Session 1" in sys_msg and len(msgs) == 6:
+            ttft = 0.035
+        else:
+            ttft = 0.003
+        return _streaming_sse_response(
+            ["Reply ", "ok."],
+            prompt_tokens=1024 + 30 * (len(msgs) - 2),
+            completion_tokens=12,
+            ttft_delay_s=ttft,
+            chunk_delay_s=0.002,
+        )
+
+    client = OpenAICompatClient(
+        base_url="http://localhost:8000/v1",
+        model="m",
+        transport=httpx.MockTransport(handler),
+    )
+    tdir = tmp_path / "transcripts"
+    case = MultiSessionCacheCase(num_sessions=3, session_tokens=1024, rounds=3, max_tokens=64)
+    res = case.run(client, RunContext(repeat=0, seed=None, extra={"transcripts_dir": str(tdir)}))
+
+    assert res.status == "pass"
+    assert res.steps == 9
+    assert sorted(history_lengths) == [2, 2, 2, 4, 4, 4, 6, 6, 6]
+    assert res.details["kind"] == "sessions"
+    assert res.details["workload"] == "multi_bot_sessions"
+    assert res.details["num_sessions"] == 3
+    assert len(res.details["per_round"]) == 3
+    assert res.details["cold_ttft_median_s"] > res.details["resume_ttft_median_s"]
+    assert res.details["resume_speedup"] > 2.0
+    assert res.details["resume_turns_total"] == 6
+    assert (tdir / "perf__bot_sessions_3x1k_r0.jsonl").is_file()
+
+
 def test_build_perf_cases_profiles() -> None:
     fast = build_perf_cases(profile="fast")
     full = build_perf_cases(profile="full")
-    assert len(fast) == 3 + 2 * 2
-    assert len(full) == 6 + 2 * 4
+    fast_ids = [c.case_id for c in fast]
+    full_ids = [c.case_id for c in full]
+    assert len(fast) == 3 + 2 * 2 + 2 + 1
+    assert len(full) == 6 + 2 * 4 + 5 + 2
+    assert "bot_overlap_32k_2active_1wake" in fast_ids
+    assert "bot_overlap_64k_2active_2wake" in fast_ids
+    assert "bot_sessions_4x32k" in fast_ids
+    assert "bot_overlap_128k_3active_1wake" in full_ids
+    assert "bot_sessions_6x40k" in full_ids

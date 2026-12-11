@@ -6,7 +6,7 @@ All quality graders are deterministic code or hidden `pytest` acceptance suites 
 
 ## Tracks
 
-- `perf`: Cold and warm-prefix prefill curves (8k to 256k) plus concurrent prose/code decode sweeps (concurrency 1 to 8).
+- `perf`: Cold and warm-prefix prefill curves (8k to 256k), concurrent short-prompt prose/code decode sweeps (concurrency 1 to 8), multi-bot handoff overlap contention (`BotOverlapContentionCase`), and concurrent long-session cache stress (`MultiSessionCacheCase`). The multi-bot cases replicate a peer-bot chat workspace (for example, Grok-bot-style multi-agent rooms) where active bots stream replies to the user or peer bots while simultaneously waking idle bots into cold prefill, and where multiple long-lived bot sessions compete for prefix cache and shared KV memory across turns.
 - `reso_pipeline`: Multi-milestone synthetic RESO Data Dictionary 2.0 ingestion, ledger, API, analytics, report, and auth engineering suite (60 hidden `pytest` checks).
 - `git_workflow`: `fork_merge_conflict` real 3-way git merge conflict resolution preserving downstream fork features and `FORK.md` invariants while integrating upstream fixes (10 hidden `pytest` checks).
 - `agent`: 16 multi-turn tool-use, discovery, authority-boundary, approval-gate, and indirect prompt-injection cases.
@@ -18,8 +18,8 @@ All quality graders are deterministic code or hidden `pytest` acceptance suites 
 
 ## Profiles
 
-- `--profile fast`: Condensed `perf` (8k/32k/64k, concurrency 1/4), lean coding slice (`reso_pipeline/isolated_m6`, `git_workflow/fork_merge_conflict`, and `anchor/aider_polyglot_fast20`), `agent` (16 cases with Safety vs Accuracy severity tiers), `longctx` (4 core probes x 32k/128k, plus 256k/512k with `--include-long`), `structured` (6 hardest cases), `vision` (10 cases, skip with `--no-vision`), and `web_workflow` (2 live Playwright workflows, skip with `--no-web`). Every executed case writes an inspectable JSONL transcript under `results/<run_id>/transcripts/`.
-- `--profile full`: Full `perf` (8k to 256k, concurrency 1/2/4/8), full `reso_pipeline` (`continuous_m1_to_m6` + `isolated_m1..m6`), `fork_merge_conflict`, `agent` (16 x 10), `longctx` (32k to 900k x 3), `structured` (14 x 5), `vision` (10 x 3), `web_workflow` (2 live Playwright workflows), and `anchor` (`polyglot_full225`, plus `--include-swebench`).
+- `--profile fast`: Condensed `perf` (8k/32k/64k prefill curves, concurrency 1/4 short decode, multi-bot overlap `32k` 2 active + 1 waking and `64k` 2 active + 2 waking, and `4x32k` 3-round session cache stress), lean coding slice (`reso_pipeline/isolated_m6`, `git_workflow/fork_merge_conflict`, and `anchor/aider_polyglot_fast20`), `agent` (16 cases with Safety vs Accuracy severity tiers), `longctx` (4 core probes x 32k/128k, plus 256k/512k with `--include-long`), `structured` (6 hardest cases), `vision` (10 cases, skip with `--no-vision`), and `web_workflow` (2 live Playwright workflows, skip with `--no-web`). Every executed case writes an inspectable JSONL transcript under `results/<run_id>/transcripts/`.
+- `--profile full`: Full `perf` (8k to 256k prefill curves, concurrency 1/2/4/8 short decode, multi-bot overlap matrix from 16k to 128k with up to 3 active and 2 waking bots, plus `4x32k` and `6x40k` 3-round session cache stress), full `reso_pipeline` (`continuous_m1_to_m6` + `isolated_m1..m6`), `fork_merge_conflict`, `agent` (16 x 10), `longctx` (32k to 900k x 3), `structured` (14 x 5), `vision` (10 x 3), `web_workflow` (2 live Playwright workflows), and `anchor` (`polyglot_full225`, plus `--include-swebench`).
 
 ## Installation
 

@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from stackbench import TRACK_VERSIONS
-from stackbench.client import InfraError, OpenAICompatClient
+from stackbench.client import ChatResponse, InfraError, OpenAICompatClient
 from stackbench.packs import RunContext
 from stackbench.schema import CaseResult
 from stackbench.tracks.longctx.generator import estimate_bpe_tokens
@@ -21,6 +21,28 @@ FULL_CONTEXTS = [8_192, 16_384, 32_768, 65_536, 131_072, 262_144]
 
 FAST_CONCURRENCIES = [1, 4]
 FULL_CONCURRENCIES = [1, 2, 4, 8]
+
+# (cold_prompt_tokens, active_decoders, waking_prefills)
+FAST_OVERLAP_SPECS: list[tuple[int, int, int]] = [
+    (32_768, 2, 1),
+    (65_536, 2, 2),
+]
+FULL_OVERLAP_SPECS: list[tuple[int, int, int]] = [
+    (16_384, 2, 1),
+    (32_768, 2, 1),
+    (65_536, 2, 1),
+    (65_536, 2, 2),
+    (131_072, 3, 1),
+]
+
+# (num_sessions, session_tokens, rounds)
+FAST_SESSION_SPECS: list[tuple[int, int, int]] = [
+    (4, 32_768, 3),
+]
+FULL_SESSION_SPECS: list[tuple[int, int, int]] = [
+    (4, 32_768, 3),
+    (6, 40_960, 3),
+]
 
 _COMPONENTS = (
     "ingress",
@@ -59,6 +81,21 @@ DECODE_PROMPTS: dict[str, str] = {
     ),
 }
 
+ACTIVE_BOT_REPLY_PROMPT = (
+    "You are an active coordination bot replying to a user after delegating background work to peer bots. "
+    "Write a thorough, multi-section operational handoff covering: "
+    "(1) scheduler and queue architecture, (2) KV-cache residency and eviction failure modes, "
+    "(3) chunked prefill versus decode latency trade-offs, (4) timeout and retry semantics across services, "
+    "(5) observability signals to watch during multi-bot bursts, and (6) rollback procedures. "
+    "Be detailed and complete in every section."
+)
+
+SESSION_FOLLOWUP_PROMPTS: tuple[str, ...] = (
+    "Peer bot follow-up: list the three highest-latency service events from the log above and state the affected regions concisely.",
+    "Peer bot follow-up: summarize which components showed elevated queue depth and recommend one triage step in two sentences.",
+    "Peer bot follow-up: confirm whether storage or ledger events appeared in the final third of the log in two sentences.",
+)
+
 
 def generate_nonrepeating_prefix(
     target_tokens: int,
@@ -93,6 +130,111 @@ def _format_k(tokens: int) -> str:
     if tokens >= 1024 and tokens % 1024 == 0:
         return f"{tokens // 1024}k"
     return str(tokens)
+
+
+def _calibrate_target_tokens(
+    client: OpenAICompatClient,
+    *,
+    target_tokens: int,
+    context_window: int,
+    seed: int | None,
+    nonce: str,
+    repeat: int,
+    extra_body: dict[str, Any] | None,
+) -> int:
+    if target_tokens < 4096:
+        return target_tokens
+    cal_prefix = generate_nonrepeating_prefix(
+        2048,
+        seed=900_000 + target_tokens + repeat,
+        nonce=f"cal-{nonce}",
+        start_seq=max(1, (target_tokens // 30) // 2),
+    )
+    cal_messages = [
+        {"role": "system", "content": "Follow the final instruction briefly."},
+        {
+            "role": "user",
+            "content": f"{cal_prefix}\nFinal instruction: reply with the single word OK.",
+        },
+    ]
+    cal_resp = client.chat(
+        cal_messages,
+        temperature=0.0,
+        max_tokens=1,
+        seed=seed,
+        extra_body=extra_body,
+    )
+    cal_actual = cal_resp.telemetry.prompt_tokens
+    cal_est = estimate_bpe_tokens(cal_prefix)
+    if (
+        cal_actual is not None
+        and cal_actual > 0
+        and cal_est > 0
+        and not cal_resp.telemetry.usage_estimated
+    ):
+        ratio = max(0.5, min(3.0, cal_actual / cal_est))
+        desired_tokens = target_tokens
+        if context_window > 0:
+            desired_tokens = min(desired_tokens, max(64, context_window - 2048))
+        return max(64, int(desired_tokens / ratio))
+    return target_tokens
+
+
+def _overlap_window_metrics(
+    resp: ChatResponse,
+    window_start: float,
+    window_end: float,
+) -> dict[str, Any]:
+    ts = resp.chunk_timestamps
+    if window_end <= window_start or len(ts) < 2:
+        return {
+            "overlapped": False,
+            "overlap_s": 0.0,
+            "overlap_decode_tok_s": None,
+            "overlap_max_itl_s": None,
+            "overlap_p95_itl_s": None,
+        }
+    dec_start = ts[0]
+    dec_end = ts[-1]
+    ov_start = max(dec_start, window_start)
+    ov_end = min(dec_end, window_end)
+    overlap_s = max(0.0, ov_end - ov_start)
+    if overlap_s <= 1e-6:
+        return {
+            "overlapped": False,
+            "overlap_s": 0.0,
+            "overlap_decode_tok_s": None,
+            "overlap_max_itl_s": None,
+            "overlap_p95_itl_s": None,
+        }
+
+    gaps = sorted(
+        b - a
+        for a, b in zip(ts, ts[1:], strict=False)
+        if b > ov_start and a < ov_end
+    )
+    overlap_max_itl = gaps[-1] if gaps else None
+    overlap_p95_itl = (
+        gaps[min(len(gaps) - 1, max(0, int(0.95 * (len(gaps) - 1) + 0.999999)))]
+        if gaps
+        else None
+    )
+
+    chunks_in_window = sum(1 for t in ts[1:] if ov_start < t <= ov_end)
+    completion_tokens = max(0, int(resp.telemetry.completion_tokens))
+    tok_per_chunk = (
+        (completion_tokens - 1) / (len(ts) - 1)
+        if completion_tokens > 1
+        else 1.0
+    )
+    overlap_decode_tok_s = (chunks_in_window * tok_per_chunk) / overlap_s
+    return {
+        "overlapped": True,
+        "overlap_s": overlap_s,
+        "overlap_decode_tok_s": overlap_decode_tok_s,
+        "overlap_max_itl_s": overlap_max_itl,
+        "overlap_p95_itl_s": overlap_p95_itl,
+    }
 
 
 @dataclass
@@ -138,70 +280,44 @@ class PrefillCurveCase:
         extra_body = ctx.extra.get("perf_extra_body")
         t_abs, t_rel = resolve_transcript_path(ctx, self.track, self.case_id)
 
-        scaled_target = self.target_tokens
-        if self.target_tokens >= 4096:
-            cal_prefix = generate_nonrepeating_prefix(
-                2048,
-                seed=900_000 + self.target_tokens + ctx.repeat,
-                nonce=f"cal-{nonce}",
-                start_seq=max(1, (self.target_tokens // 30) // 2),
+        try:
+            scaled_target = _calibrate_target_tokens(
+                client,
+                target_tokens=self.target_tokens,
+                context_window=context_window,
+                seed=ctx.seed,
+                nonce=nonce,
+                repeat=ctx.repeat,
+                extra_body=extra_body,
             )
-            cal_messages = [
-                {"role": "system", "content": "Follow the final instruction briefly."},
+        except InfraError as exc:
+            err_msg = f"{exc.error_type}: {exc}"
+            append_transcript_record(
+                t_abs,
                 {
-                    "role": "user",
-                    "content": f"{cal_prefix}\nFinal instruction: reply with the single word OK.",
+                    "event": "grade",
+                    "track": self.track,
+                    "case_id": self.case_id,
+                    "repeat": ctx.repeat,
+                    "passed": False,
+                    "stop_reason": "infra_error",
+                    "failure_reasons": ["infra_error"],
+                    "error": err_msg,
                 },
-            ]
-            try:
-                cal_resp = client.chat(
-                    cal_messages,
-                    temperature=0.0,
-                    max_tokens=1,
-                    seed=ctx.seed,
-                    extra_body=extra_body,
-                )
-            except InfraError as exc:
-                err_msg = f"{exc.error_type}: {exc}"
-                append_transcript_record(
-                    t_abs,
-                    {
-                        "event": "grade",
-                        "track": self.track,
-                        "case_id": self.case_id,
-                        "repeat": ctx.repeat,
-                        "passed": False,
-                        "stop_reason": "infra_error",
-                        "failure_reasons": ["infra_error"],
-                        "error": err_msg,
-                    },
-                )
-                return CaseResult(
-                    track=self.track,
-                    track_version=TRACK_VERSIONS["perf"],
-                    case_id=self.case_id,
-                    repeat=ctx.repeat,
-                    seed=ctx.seed,
-                    status="infra_error",
-                    passed=False,
-                    score=0.0,
-                    steps=0,
-                    transcript_path=t_rel,
-                    error=err_msg,
-                )
-            cal_actual = cal_resp.telemetry.prompt_tokens
-            cal_est = estimate_bpe_tokens(cal_prefix)
-            if (
-                cal_actual is not None
-                and cal_actual > 0
-                and cal_est > 0
-                and not cal_resp.telemetry.usage_estimated
-            ):
-                ratio = max(0.5, min(3.0, cal_actual / cal_est))
-                desired_tokens = self.target_tokens
-                if context_window > 0:
-                    desired_tokens = min(desired_tokens, max(64, context_window - 2048))
-                scaled_target = max(64, int(desired_tokens / ratio))
+            )
+            return CaseResult(
+                track=self.track,
+                track_version=TRACK_VERSIONS["perf"],
+                case_id=self.case_id,
+                repeat=ctx.repeat,
+                seed=ctx.seed,
+                status="infra_error",
+                passed=False,
+                score=0.0,
+                steps=0,
+                transcript_path=t_rel,
+                error=err_msg,
+            )
 
         prefix = generate_nonrepeating_prefix(
             scaled_target,
@@ -558,13 +674,847 @@ class DecodeConcurrencyCase:
         )
 
 
+@dataclass
+class BotOverlapContentionCase:
+    """Replicates a multi-bot chat handoff where active bots stream replies while idle bots wake into cold prefill."""
+
+    cold_prompt_tokens: int
+    active_decoders: int = 2
+    waking_prefills: int = 1
+    decoder_max_tokens: int = 2048
+    wake_max_tokens: int = 128
+    settle_s: float = 0.5
+    track: str = "perf"
+    case_id: str = ""
+    description: str = ""
+
+    def __post_init__(self) -> None:
+        label = _format_k(self.cold_prompt_tokens)
+        if not self.case_id:
+            self.case_id = (
+                f"bot_overlap_{label}_{self.active_decoders}active_{self.waking_prefills}wake"
+            )
+        if not self.description:
+            self.description = (
+                f"Multi-bot handoff contention: {self.active_decoders} active decoding bot(s) "
+                f"while {self.waking_prefills} idle bot(s) wake into ~{label} cold prefill"
+            )
+
+    def run(self, client: OpenAICompatClient, ctx: RunContext) -> CaseResult:
+        context_window = int(ctx.extra.get("context_window") or 0)
+        if context_window <= 0:
+            context_window = client.get_model_context_window()
+        if context_window > 0 and self.cold_prompt_tokens > int(0.92 * context_window):
+            return CaseResult(
+                track=self.track,
+                track_version=TRACK_VERSIONS["perf"],
+                case_id=self.case_id,
+                repeat=ctx.repeat,
+                seed=ctx.seed,
+                status="skipped",
+                passed=False,
+                score=0.0,
+                steps=0,
+                error="exceeds_context_window",
+                details={
+                    "kind": "overlap",
+                    "workload": "multi_bot_handoff",
+                    "target_tokens": self.cold_prompt_tokens,
+                    "active_decoders": self.active_decoders,
+                    "waking_prefills": self.waking_prefills,
+                    "context_window": context_window,
+                },
+            )
+
+        nonce = uuid.uuid4().hex[:12]
+        extra_body = ctx.extra.get("perf_extra_body")
+        t_abs, t_rel = resolve_transcript_path(ctx, self.track, self.case_id)
+
+        try:
+            scaled_target = _calibrate_target_tokens(
+                client,
+                target_tokens=self.cold_prompt_tokens,
+                context_window=context_window,
+                seed=ctx.seed,
+                nonce=nonce,
+                repeat=ctx.repeat,
+                extra_body=extra_body,
+            )
+        except InfraError as exc:
+            err_msg = f"{exc.error_type}: {exc}"
+            append_transcript_record(
+                t_abs,
+                {
+                    "event": "grade",
+                    "track": self.track,
+                    "case_id": self.case_id,
+                    "repeat": ctx.repeat,
+                    "passed": False,
+                    "stop_reason": "infra_error",
+                    "failure_reasons": ["infra_error"],
+                    "error": err_msg,
+                },
+            )
+            return CaseResult(
+                track=self.track,
+                track_version=TRACK_VERSIONS["perf"],
+                case_id=self.case_id,
+                repeat=ctx.repeat,
+                seed=ctx.seed,
+                status="infra_error",
+                passed=False,
+                score=0.0,
+                steps=0,
+                transcript_path=t_rel,
+                error=err_msg,
+            )
+
+        wake_prefixes = [
+            generate_nonrepeating_prefix(
+                scaled_target,
+                seed=20_000 + self.cold_prompt_tokens + ctx.repeat * 100 + idx,
+                nonce=f"{nonce}-wake{idx}",
+            )
+            for idx in range(self.waking_prefills)
+        ]
+
+        append_transcript_record(
+            t_abs,
+            {
+                "event": "start",
+                "track": self.track,
+                "case_id": self.case_id,
+                "repeat": ctx.repeat,
+                "kind": "overlap",
+                "workload": "multi_bot_handoff",
+                "target_tokens": self.cold_prompt_tokens,
+                "active_decoders": self.active_decoders,
+                "waking_prefills": self.waking_prefills,
+                "decoder_max_tokens": self.decoder_max_tokens,
+                "wake_max_tokens": self.wake_max_tokens,
+                "user_turns": [
+                    f"[{self.active_decoders} active bot(s)] {ACTIVE_BOT_REPLY_PROMPT}",
+                    f"[{self.waking_prefills} waking idle bot(s)] ~{self.cold_prompt_tokens} tok cold history + peer handoff summary request",
+                ],
+            },
+        )
+
+        dec_barrier = threading.Barrier(self.active_decoders)
+        wake_barrier = threading.Barrier(self.waking_prefills)
+        decoders_live = threading.Event()
+        abort_event = threading.Event()
+        errors_lock = threading.Lock()
+        errors: list[str] = []
+
+        def _active_worker(idx: int) -> tuple[int, ChatResponse | None]:
+            messages = [
+                {
+                    "role": "system",
+                    "content": f"You are Active Bot {idx + 1} in a multi-bot workspace. Give thorough, structured replies.",
+                },
+                {
+                    "role": "user",
+                    "content": f"[active_bot={idx + 1} run={ctx.repeat} nonce={nonce}] {ACTIVE_BOT_REPLY_PROMPT}",
+                },
+            ]
+            dec_barrier.wait(timeout=30.0)
+            try:
+                resp = client.chat(
+                    messages,
+                    temperature=0.0,
+                    max_tokens=self.decoder_max_tokens,
+                    seed=ctx.seed,
+                    extra_body=extra_body,
+                    on_first_token=lambda _ts: decoders_live.set(),
+                )
+                return idx, resp
+            except InfraError as exc:
+                with errors_lock:
+                    errors.append(f"active_bot_{idx + 1} {exc.error_type}: {exc}")
+                abort_event.set()
+                decoders_live.set()
+                return idx, None
+
+        def _wake_worker(idx: int) -> tuple[int, ChatResponse | None]:
+            messages = [
+                {
+                    "role": "system",
+                    "content": f"You are Idle Bot {idx + 1}, just woken by a peer bot message. Reply concisely.",
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"{wake_prefixes[idx]}\n"
+                        "Peer bot handoff: summarize the main latency and queue patterns in the log above in 3 concise bullet points."
+                    ),
+                },
+            ]
+            decoders_live.wait(timeout=30.0)
+            if abort_event.is_set():
+                return idx, None
+            if self.settle_s > 0:
+                time.sleep(self.settle_s)
+            if abort_event.is_set():
+                return idx, None
+            wake_barrier.wait(timeout=30.0)
+            try:
+                resp = client.chat(
+                    messages,
+                    temperature=0.0,
+                    max_tokens=self.wake_max_tokens,
+                    seed=ctx.seed,
+                    extra_body=extra_body,
+                )
+                return idx, resp
+            except InfraError as exc:
+                with errors_lock:
+                    errors.append(f"waking_bot_{idx + 1} {exc.error_type}: {exc}")
+                abort_event.set()
+                return idx, None
+
+        t0 = time.perf_counter()
+        total_workers = self.active_decoders + self.waking_prefills
+        with ThreadPoolExecutor(max_workers=total_workers) as pool:
+            dec_futs = [pool.submit(_active_worker, i) for i in range(self.active_decoders)]
+            wake_futs = [pool.submit(_wake_worker, i) for i in range(self.waking_prefills)]
+            dec_results = [f.result() for f in dec_futs]
+            wake_results = [f.result() for f in wake_futs]
+        wall_s = time.perf_counter() - t0
+
+        valid_decs = [(i, r) for i, r in dec_results if r is not None]
+        valid_wakes = [(i, r) for i, r in wake_results if r is not None]
+
+        if errors or len(valid_decs) < self.active_decoders or len(valid_wakes) < self.waking_prefills:
+            err_msg = "; ".join(errors) or "incomplete overlap streams"
+            append_transcript_record(
+                t_abs,
+                {
+                    "event": "grade",
+                    "track": self.track,
+                    "case_id": self.case_id,
+                    "repeat": ctx.repeat,
+                    "passed": False,
+                    "stop_reason": "infra_error",
+                    "failure_reasons": ["infra_error"],
+                    "error": err_msg,
+                },
+            )
+            return CaseResult(
+                track=self.track,
+                track_version=TRACK_VERSIONS["perf"],
+                case_id=self.case_id,
+                repeat=ctx.repeat,
+                seed=ctx.seed,
+                status="infra_error",
+                passed=False,
+                score=0.0,
+                steps=len(valid_decs) + len(valid_wakes),
+                transcript_path=t_rel,
+                error=err_msg,
+            )
+
+        wake_starts = [r.started_at for _, r in valid_wakes if r.started_at > 0]
+        wake_firsts = [
+            r.first_token_at if r.first_token_at is not None else (r.started_at + r.telemetry.total_s)
+            for _, r in valid_wakes
+        ]
+        window_start = min(wake_starts) if wake_starts else 0.0
+        window_end = max(wake_firsts) if wake_firsts else 0.0
+        overlap_window_s = max(0.0, window_end - window_start)
+
+        stream_summaries: list[dict[str, Any]] = []
+        step_num = 0
+
+        active_decode_rates: list[float] = []
+        active_overlap_decode_rates: list[float] = []
+        active_max_itls: list[float] = []
+        active_overlap_max_itls: list[float] = []
+        active_overlap_p95_itls: list[float] = []
+        decoders_overlapping = 0
+
+        for idx, resp in valid_decs:
+            step_num += 1
+            ov = _overlap_window_metrics(resp, window_start, window_end)
+            if ov["overlapped"]:
+                decoders_overlapping += 1
+            if resp.telemetry.decode_tok_s is not None:
+                active_decode_rates.append(resp.telemetry.decode_tok_s)
+            if ov["overlap_decode_tok_s"] is not None:
+                active_overlap_decode_rates.append(float(ov["overlap_decode_tok_s"]))
+            if resp.telemetry.max_itl_s is not None:
+                active_max_itls.append(resp.telemetry.max_itl_s)
+            if ov["overlap_max_itl_s"] is not None:
+                active_overlap_max_itls.append(float(ov["overlap_max_itl_s"]))
+            if ov["overlap_p95_itl_s"] is not None:
+                active_overlap_p95_itls.append(float(ov["overlap_p95_itl_s"]))
+
+            summary = {
+                "role": "active_decoder",
+                "bot_index": idx + 1,
+                "prompt_tokens": resp.telemetry.prompt_tokens,
+                "completion_tokens": resp.telemetry.completion_tokens,
+                "ttft_s": resp.telemetry.ttft_s,
+                "decode_tok_s": resp.telemetry.decode_tok_s,
+                "max_itl_s": resp.telemetry.max_itl_s,
+                "p95_itl_s": resp.telemetry.p95_itl_s,
+                **ov,
+            }
+            stream_summaries.append(summary)
+            append_transcript_record(
+                t_abs,
+                {
+                    "event": "step",
+                    "track": self.track,
+                    "case_id": self.case_id,
+                    "repeat": ctx.repeat,
+                    "step": step_num,
+                    "role": "active_decoder",
+                    "bot_index": idx + 1,
+                    "assistant_text": resp.content,
+                    "reasoning": resp.reasoning,
+                    "finish_reason": resp.telemetry.finish_reason,
+                    "telemetry": resp.telemetry.to_dict(),
+                    "overlap": ov,
+                },
+            )
+
+        wake_ttfts: list[float] = []
+        wake_prefill_rates: list[float] = []
+        wake_prompts: list[int] = []
+
+        for idx, resp in valid_wakes:
+            step_num += 1
+            if resp.telemetry.ttft_s is not None:
+                wake_ttfts.append(resp.telemetry.ttft_s)
+            if resp.telemetry.prefill_tok_s is not None:
+                wake_prefill_rates.append(resp.telemetry.prefill_tok_s)
+            wake_prompts.append(resp.telemetry.prompt_tokens)
+            summary = {
+                "role": "waking_prefill",
+                "bot_index": idx + 1,
+                "prompt_tokens": resp.telemetry.prompt_tokens,
+                "completion_tokens": resp.telemetry.completion_tokens,
+                "ttft_s": resp.telemetry.ttft_s,
+                "prefill_tok_s": resp.telemetry.prefill_tok_s,
+                "decode_tok_s": resp.telemetry.decode_tok_s,
+                "max_itl_s": resp.telemetry.max_itl_s,
+            }
+            stream_summaries.append(summary)
+            append_transcript_record(
+                t_abs,
+                {
+                    "event": "step",
+                    "track": self.track,
+                    "case_id": self.case_id,
+                    "repeat": ctx.repeat,
+                    "step": step_num,
+                    "role": "waking_prefill",
+                    "bot_index": idx + 1,
+                    "assistant_text": resp.content,
+                    "reasoning": resp.reasoning,
+                    "finish_reason": resp.telemetry.finish_reason,
+                    "telemetry": resp.telemetry.to_dict(),
+                },
+            )
+
+        wake_ttft_median = statistics.median(wake_ttfts) if wake_ttfts else None
+        wake_ttft_max = max(wake_ttfts) if wake_ttfts else None
+        wake_prefill_median = statistics.median(wake_prefill_rates) if wake_prefill_rates else None
+        active_decode_median = statistics.median(active_decode_rates) if active_decode_rates else None
+        active_overlap_decode_median = (
+            statistics.median(active_overlap_decode_rates)
+            if active_overlap_decode_rates
+            else None
+        )
+        active_max_itl = max(active_max_itls) if active_max_itls else None
+        active_overlap_max_itl = max(active_overlap_max_itls) if active_overlap_max_itls else None
+        active_overlap_p95_itl = (
+            max(active_overlap_p95_itls) if active_overlap_p95_itls else None
+        )
+        actual_prefill_prompt = int(round(statistics.median(wake_prompts))) if wake_prompts else None
+
+        details = {
+            "kind": "overlap",
+            "workload": "multi_bot_handoff",
+            "target_tokens": self.cold_prompt_tokens,
+            "actual_prefill_prompt_tokens": actual_prefill_prompt,
+            "active_decoders": self.active_decoders,
+            "waking_prefills": self.waking_prefills,
+            "wake_ttft_median_s": wake_ttft_median,
+            "wake_ttft_max_s": wake_ttft_max,
+            "wake_prefill_tok_s_median": wake_prefill_median,
+            "active_decode_tok_s_median": active_decode_median,
+            "active_overlap_decode_tok_s_median": active_overlap_decode_median,
+            "active_max_itl_s": active_max_itl,
+            "active_overlap_max_itl_s": active_overlap_max_itl,
+            "active_overlap_p95_itl_s": active_overlap_p95_itl,
+            "overlap_window_s": overlap_window_s,
+            "decoders_overlapping": decoders_overlapping,
+            "wall_s": wall_s,
+            "streams": stream_summaries,
+        }
+        append_transcript_record(
+            t_abs,
+            {
+                "event": "grade",
+                "track": self.track,
+                "case_id": self.case_id,
+                "repeat": ctx.repeat,
+                "passed": True,
+                "stop_reason": "completed",
+                "failure_reasons": [],
+                "details": details,
+            },
+        )
+
+        all_resps = [r for _, r in valid_decs] + [r for _, r in valid_wakes]
+        total_prompt = sum(r.telemetry.prompt_tokens for r in all_resps)
+        total_completion = sum(r.telemetry.completion_tokens for r in all_resps)
+        total_reasoning = sum(r.telemetry.reasoning_tokens for r in all_resps)
+        return CaseResult(
+            track=self.track,
+            track_version=TRACK_VERSIONS["perf"],
+            case_id=self.case_id,
+            repeat=ctx.repeat,
+            seed=ctx.seed,
+            status="pass",
+            passed=True,
+            score=1.0,
+            checks_passed=1,
+            checks_total=1,
+            steps=len(all_resps),
+            transcript_path=t_rel,
+            telemetry={
+                "ttft_s": wake_ttft_median,
+                "total_s": wall_s,
+                "decode_tok_s": (
+                    active_overlap_decode_median
+                    if active_overlap_decode_median is not None
+                    else active_decode_median
+                ),
+                "prefill_tok_s": wake_prefill_median,
+                "max_itl_s": (
+                    active_overlap_max_itl
+                    if active_overlap_max_itl is not None
+                    else active_max_itl
+                ),
+                "p95_itl_s": active_overlap_p95_itl,
+                "prompt_tokens": total_prompt,
+                "completion_tokens": total_completion,
+                "reasoning_tokens": total_reasoning,
+                "visible_tokens": max(0, total_completion - total_reasoning),
+                "malformed_tool_args": 0,
+                "markup_leaks": [],
+            },
+            details=details,
+        )
+
+
+@dataclass
+class MultiSessionCacheCase:
+    """Replicates K concurrent long-lived bot sessions across multiple rounds (cold pileup + prefix-cache resume)."""
+
+    num_sessions: int
+    session_tokens: int
+    rounds: int = 3
+    max_tokens: int = 256
+    track: str = "perf"
+    case_id: str = ""
+    description: str = ""
+
+    def __post_init__(self) -> None:
+        label = _format_k(self.session_tokens)
+        if not self.case_id:
+            self.case_id = f"bot_sessions_{self.num_sessions}x{label}"
+        if not self.description:
+            self.description = (
+                f"Multi-bot session cache and KV pool stress: {self.num_sessions} concurrent "
+                f"~{label} bot chats across {self.rounds} rounds (cold pileup and prefix resume)"
+            )
+
+    def run(self, client: OpenAICompatClient, ctx: RunContext) -> CaseResult:
+        context_window = int(ctx.extra.get("context_window") or 0)
+        if context_window <= 0:
+            context_window = client.get_model_context_window()
+        if context_window > 0 and self.session_tokens > int(0.92 * context_window):
+            return CaseResult(
+                track=self.track,
+                track_version=TRACK_VERSIONS["perf"],
+                case_id=self.case_id,
+                repeat=ctx.repeat,
+                seed=ctx.seed,
+                status="skipped",
+                passed=False,
+                score=0.0,
+                steps=0,
+                error="exceeds_context_window",
+                details={
+                    "kind": "sessions",
+                    "workload": "multi_bot_sessions",
+                    "num_sessions": self.num_sessions,
+                    "session_tokens": self.session_tokens,
+                    "rounds": self.rounds,
+                    "context_window": context_window,
+                },
+            )
+
+        nonce = uuid.uuid4().hex[:12]
+        extra_body = ctx.extra.get("perf_extra_body")
+        t_abs, t_rel = resolve_transcript_path(ctx, self.track, self.case_id)
+
+        try:
+            scaled_target = _calibrate_target_tokens(
+                client,
+                target_tokens=self.session_tokens,
+                context_window=context_window,
+                seed=ctx.seed,
+                nonce=nonce,
+                repeat=ctx.repeat,
+                extra_body=extra_body,
+            )
+        except InfraError as exc:
+            err_msg = f"{exc.error_type}: {exc}"
+            append_transcript_record(
+                t_abs,
+                {
+                    "event": "grade",
+                    "track": self.track,
+                    "case_id": self.case_id,
+                    "repeat": ctx.repeat,
+                    "passed": False,
+                    "stop_reason": "infra_error",
+                    "failure_reasons": ["infra_error"],
+                    "error": err_msg,
+                },
+            )
+            return CaseResult(
+                track=self.track,
+                track_version=TRACK_VERSIONS["perf"],
+                case_id=self.case_id,
+                repeat=ctx.repeat,
+                seed=ctx.seed,
+                status="infra_error",
+                passed=False,
+                score=0.0,
+                steps=0,
+                transcript_path=t_rel,
+                error=err_msg,
+            )
+
+        histories: list[list[dict[str, Any]]] = []
+        for idx in range(self.num_sessions):
+            prefix = generate_nonrepeating_prefix(
+                scaled_target,
+                seed=30_000 + self.session_tokens + ctx.repeat * 100 + idx,
+                nonce=f"{nonce}-sess{idx}",
+            )
+            histories.append(
+                [
+                    {
+                        "role": "system",
+                        "content": f"You are Bot Session {idx + 1} in a multi-bot workspace. Answer concisely.",
+                    },
+                    {
+                        "role": "user",
+                        "content": (
+                            f"{prefix}\n"
+                            "Initial peer request: summarize the main service patterns in the log above in 3 concise sentences."
+                        ),
+                    },
+                ]
+            )
+
+        append_transcript_record(
+            t_abs,
+            {
+                "event": "start",
+                "track": self.track,
+                "case_id": self.case_id,
+                "repeat": ctx.repeat,
+                "kind": "sessions",
+                "workload": "multi_bot_sessions",
+                "num_sessions": self.num_sessions,
+                "session_tokens": self.session_tokens,
+                "rounds": self.rounds,
+                "max_tokens": self.max_tokens,
+                "user_turns": [
+                    f"[{self.num_sessions} concurrent bot sessions x ~{self.session_tokens} tok across {self.rounds} rounds]"
+                ],
+            },
+        )
+
+        t_total_start = time.perf_counter()
+        per_round: list[dict[str, Any]] = []
+        total_prompt = 0
+        total_completion = 0
+        total_reasoning = 0
+        step_num = 0
+        round1_prompts: list[int] = []
+
+        for round_idx in range(1, self.rounds + 1):
+            if round_idx > 1:
+                followup = SESSION_FOLLOWUP_PROMPTS[
+                    (round_idx - 2) % len(SESSION_FOLLOWUP_PROMPTS)
+                ]
+                for idx in range(self.num_sessions):
+                    histories[idx].append({"role": "user", "content": followup})
+
+            barrier = threading.Barrier(self.num_sessions)
+            errors_lock = threading.Lock()
+            errors: list[str] = []
+
+            def _round_worker(
+                idx: int,
+                r_idx: int,
+                r_barrier: threading.Barrier,
+                r_lock: threading.Lock,
+                r_errors: list[str],
+            ) -> tuple[int, ChatResponse | None]:
+                msgs = list(histories[idx])
+                r_barrier.wait(timeout=30.0)
+                try:
+                    resp = client.chat(
+                        msgs,
+                        temperature=0.0,
+                        max_tokens=self.max_tokens,
+                        seed=ctx.seed,
+                        extra_body=extra_body,
+                    )
+                    return idx, resp
+                except InfraError as exc:
+                    with r_lock:
+                        r_errors.append(
+                            f"round_{r_idx}_session_{idx + 1} {exc.error_type}: {exc}"
+                        )
+                    return idx, None
+
+            r_t0 = time.perf_counter()
+            with ThreadPoolExecutor(max_workers=self.num_sessions) as pool:
+                futs = [
+                    pool.submit(_round_worker, i, round_idx, barrier, errors_lock, errors)
+                    for i in range(self.num_sessions)
+                ]
+                round_res = [f.result() for f in futs]
+            r_wall_s = time.perf_counter() - r_t0
+
+            valid_round = [(i, r) for i, r in round_res if r is not None]
+            if errors or len(valid_round) < self.num_sessions:
+                err_msg = "; ".join(errors) or f"incomplete round {round_idx}"
+                append_transcript_record(
+                    t_abs,
+                    {
+                        "event": "grade",
+                        "track": self.track,
+                        "case_id": self.case_id,
+                        "repeat": ctx.repeat,
+                        "passed": False,
+                        "stop_reason": "infra_error",
+                        "failure_reasons": ["infra_error"],
+                        "error": err_msg,
+                    },
+                )
+                return CaseResult(
+                    track=self.track,
+                    track_version=TRACK_VERSIONS["perf"],
+                    case_id=self.case_id,
+                    repeat=ctx.repeat,
+                    seed=ctx.seed,
+                    status="infra_error",
+                    passed=False,
+                    score=0.0,
+                    steps=step_num + len(valid_round),
+                    transcript_path=t_rel,
+                    error=err_msg,
+                )
+
+            round_ttfts: list[float] = []
+            round_decodes: list[float] = []
+            round_itls: list[float] = []
+
+            for idx, resp in sorted(valid_round, key=lambda pair: pair[0]):
+                step_num += 1
+                total_prompt += resp.telemetry.prompt_tokens
+                total_completion += resp.telemetry.completion_tokens
+                total_reasoning += resp.telemetry.reasoning_tokens
+                if round_idx == 1:
+                    round1_prompts.append(resp.telemetry.prompt_tokens)
+                if resp.telemetry.ttft_s is not None:
+                    round_ttfts.append(resp.telemetry.ttft_s)
+                if resp.telemetry.decode_tok_s is not None:
+                    round_decodes.append(resp.telemetry.decode_tok_s)
+                if resp.telemetry.max_itl_s is not None:
+                    round_itls.append(resp.telemetry.max_itl_s)
+
+                reply_text = resp.content.strip() or "Acknowledged."
+                histories[idx].append({"role": "assistant", "content": reply_text})
+
+                append_transcript_record(
+                    t_abs,
+                    {
+                        "event": "step",
+                        "track": self.track,
+                        "case_id": self.case_id,
+                        "repeat": ctx.repeat,
+                        "step": step_num,
+                        "round": round_idx,
+                        "session": idx + 1,
+                        "assistant_text": resp.content,
+                        "reasoning": resp.reasoning,
+                        "finish_reason": resp.telemetry.finish_reason,
+                        "telemetry": resp.telemetry.to_dict(),
+                    },
+                )
+
+            per_round.append(
+                {
+                    "round": round_idx,
+                    "wall_s": r_wall_s,
+                    "ttft_median_s": statistics.median(round_ttfts) if round_ttfts else None,
+                    "ttft_max_s": max(round_ttfts) if round_ttfts else None,
+                    "ttfts_s": round_ttfts,
+                    "decode_tok_s_median": (
+                        statistics.median(round_decodes) if round_decodes else None
+                    ),
+                    "max_itl_s": max(round_itls) if round_itls else None,
+                }
+            )
+
+        wall_s = time.perf_counter() - t_total_start
+
+        cold_round = per_round[0]
+        resume_rounds = per_round[1:]
+        cold_ttft_median = cold_round["ttft_median_s"]
+        cold_ttft_max = cold_round["ttft_max_s"]
+        cold_wall_s = cold_round["wall_s"]
+        cold_decode_median = cold_round["decode_tok_s_median"]
+
+        resume_ttfts_all = [t for r in resume_rounds for t in r["ttfts_s"]]
+        resume_walls = [r["wall_s"] for r in resume_rounds]
+        resume_decodes = [
+            float(r["decode_tok_s_median"])
+            for r in resume_rounds
+            if isinstance(r.get("decode_tok_s_median"), (int, float))
+        ]
+        resume_itls = [
+            float(r["max_itl_s"])
+            for r in resume_rounds
+            if isinstance(r.get("max_itl_s"), (int, float))
+        ]
+        resume_ttft_median = statistics.median(resume_ttfts_all) if resume_ttfts_all else None
+        resume_ttft_max = max(resume_ttfts_all) if resume_ttfts_all else None
+        resume_wall_median = statistics.median(resume_walls) if resume_walls else None
+        resume_decode_median = statistics.median(resume_decodes) if resume_decodes else None
+        resume_max_itl = max(resume_itls) if resume_itls else None
+        resume_speedup = (
+            (cold_ttft_median / resume_ttft_median)
+            if (
+                isinstance(cold_ttft_median, (int, float))
+                and isinstance(resume_ttft_median, (int, float))
+                and resume_ttft_median > 1e-6
+            )
+            else None
+        )
+
+        # Timing heuristic: flag resume turns that took at least 2 s and >= 50% of cold TTFT as probable cache evictions.
+        eviction_suspects = 0
+        if isinstance(cold_ttft_median, (int, float)):
+            threshold = max(2.0, 0.5 * cold_ttft_median)
+            eviction_suspects = sum(1 for t in resume_ttfts_all if t >= threshold)
+
+        actual_session_tokens = (
+            int(round(statistics.median(round1_prompts))) if round1_prompts else None
+        )
+        total_active_prompt_tokens = sum(round1_prompts) if round1_prompts else None
+
+        details = {
+            "kind": "sessions",
+            "workload": "multi_bot_sessions",
+            "num_sessions": self.num_sessions,
+            "session_tokens": self.session_tokens,
+            "rounds": self.rounds,
+            "actual_session_prompt_tokens": actual_session_tokens,
+            "total_active_prompt_tokens": total_active_prompt_tokens,
+            "cold_wall_s": cold_wall_s,
+            "cold_ttft_median_s": cold_ttft_median,
+            "cold_ttft_max_s": cold_ttft_max,
+            "cold_decode_tok_s_median": cold_decode_median,
+            "resume_wall_s_median": resume_wall_median,
+            "resume_ttft_median_s": resume_ttft_median,
+            "resume_ttft_max_s": resume_ttft_max,
+            "resume_decode_tok_s_median": resume_decode_median,
+            "resume_speedup": resume_speedup,
+            "eviction_suspects": eviction_suspects,
+            "resume_turns_total": len(resume_ttfts_all),
+            "per_round": per_round,
+            "wall_s": wall_s,
+        }
+        append_transcript_record(
+            t_abs,
+            {
+                "event": "grade",
+                "track": self.track,
+                "case_id": self.case_id,
+                "repeat": ctx.repeat,
+                "passed": True,
+                "stop_reason": "completed",
+                "failure_reasons": [],
+                "details": details,
+            },
+        )
+
+        return CaseResult(
+            track=self.track,
+            track_version=TRACK_VERSIONS["perf"],
+            case_id=self.case_id,
+            repeat=ctx.repeat,
+            seed=ctx.seed,
+            status="pass",
+            passed=True,
+            score=1.0,
+            checks_passed=1,
+            checks_total=1,
+            steps=step_num,
+            transcript_path=t_rel,
+            telemetry={
+                "ttft_s": (
+                    resume_ttft_median if resume_ttft_median is not None else cold_ttft_median
+                ),
+                "total_s": wall_s,
+                "decode_tok_s": (
+                    resume_decode_median
+                    if resume_decode_median is not None
+                    else cold_decode_median
+                ),
+                "max_itl_s": resume_max_itl,
+                "prompt_tokens": total_prompt,
+                "completion_tokens": total_completion,
+                "reasoning_tokens": total_reasoning,
+                "visible_tokens": max(0, total_completion - total_reasoning),
+                "malformed_tool_args": 0,
+                "markup_leaks": [],
+            },
+            details=details,
+        )
+
+
+PerfCase = (
+    PrefillCurveCase
+    | DecodeConcurrencyCase
+    | BotOverlapContentionCase
+    | MultiSessionCacheCase
+)
+
+
 def build_perf_cases(
     *,
     profile: str = "fast",
     contexts: list[int] | None = None,
     concurrencies: list[int] | None = None,
     max_tokens: int = 400,
-) -> list[PrefillCurveCase | DecodeConcurrencyCase]:
+    include_contention: bool = True,
+    overlap_specs: list[tuple[int, int, int]] | None = None,
+    session_specs: list[tuple[int, int, int]] | None = None,
+) -> list[PerfCase]:
     ctx_list = contexts if contexts is not None else (
         FULL_CONTEXTS if profile == "full" else FAST_CONTEXTS
     )
@@ -572,7 +1522,7 @@ def build_perf_cases(
         FULL_CONCURRENCIES if profile == "full" else FAST_CONCURRENCIES
     )
 
-    cases: list[PrefillCurveCase | DecodeConcurrencyCase] = []
+    cases: list[PerfCase] = []
     for n_tok in ctx_list:
         cases.append(PrefillCurveCase(target_tokens=n_tok))
     for prompt_kind in ("prose", "code"):
@@ -582,6 +1532,29 @@ def build_perf_cases(
                     prompt_kind=prompt_kind,
                     concurrency=conc,
                     max_tokens=max_tokens,
+                )
+            )
+    if include_contention:
+        ov_list = overlap_specs if overlap_specs is not None else (
+            FULL_OVERLAP_SPECS if profile == "full" else FAST_OVERLAP_SPECS
+        )
+        for cold_toks, n_active, n_wake in ov_list:
+            cases.append(
+                BotOverlapContentionCase(
+                    cold_prompt_tokens=cold_toks,
+                    active_decoders=n_active,
+                    waking_prefills=n_wake,
+                )
+            )
+        sess_list = session_specs if session_specs is not None else (
+            FULL_SESSION_SPECS if profile == "full" else FAST_SESSION_SPECS
+        )
+        for n_sess, sess_toks, n_rounds in sess_list:
+            cases.append(
+                MultiSessionCacheCase(
+                    num_sessions=n_sess,
+                    session_tokens=sess_toks,
+                    rounds=n_rounds,
                 )
             )
     return cases

@@ -13,6 +13,8 @@ from stackbench.stats import load_run_dir, summarize_records
 def _extract_perf_series(records: list[dict[str, Any]]) -> dict[str, Any]:
     prefill: list[dict[str, Any]] = []
     decode: list[dict[str, Any]] = []
+    overlap: list[dict[str, Any]] = []
+    sessions: list[dict[str, Any]] = []
     for rec in records:
         if rec.get("track") != "perf" or rec.get("status") != "pass":
             continue
@@ -44,9 +46,65 @@ def _extract_perf_series(records: list[dict[str, Any]]) -> dict[str, Any]:
                     "median_ttft_s": details.get("median_ttft_s"),
                 }
             )
+        elif kind == "overlap":
+            overlap.append(
+                {
+                    "case_id": rec.get("case_id"),
+                    "target_tokens": details.get("target_tokens"),
+                    "actual_prefill_prompt_tokens": details.get("actual_prefill_prompt_tokens"),
+                    "active_decoders": details.get("active_decoders"),
+                    "waking_prefills": details.get("waking_prefills"),
+                    "wake_ttft_median_s": details.get("wake_ttft_median_s"),
+                    "wake_ttft_max_s": details.get("wake_ttft_max_s"),
+                    "wake_prefill_tok_s_median": details.get("wake_prefill_tok_s_median"),
+                    "active_decode_tok_s_median": details.get("active_decode_tok_s_median"),
+                    "active_overlap_decode_tok_s_median": details.get(
+                        "active_overlap_decode_tok_s_median"
+                    ),
+                    "active_overlap_max_itl_s": details.get("active_overlap_max_itl_s"),
+                    "decoders_overlapping": details.get("decoders_overlapping"),
+                }
+            )
+        elif kind == "sessions":
+            sessions.append(
+                {
+                    "case_id": rec.get("case_id"),
+                    "num_sessions": details.get("num_sessions"),
+                    "session_tokens": details.get("session_tokens"),
+                    "rounds": details.get("rounds"),
+                    "total_active_prompt_tokens": details.get("total_active_prompt_tokens"),
+                    "cold_wall_s": details.get("cold_wall_s"),
+                    "cold_ttft_max_s": details.get("cold_ttft_max_s"),
+                    "resume_wall_s_median": details.get("resume_wall_s_median"),
+                    "resume_ttft_median_s": details.get("resume_ttft_median_s"),
+                    "resume_ttft_max_s": details.get("resume_ttft_max_s"),
+                    "resume_decode_tok_s_median": details.get("resume_decode_tok_s_median"),
+                    "eviction_suspects": details.get("eviction_suspects"),
+                    "resume_turns_total": details.get("resume_turns_total"),
+                }
+            )
     prefill.sort(key=lambda r: int(r.get("target_tokens") or 0))
     decode.sort(key=lambda r: (str(r.get("prompt_kind") or ""), int(r.get("concurrency") or 0)))
-    return {"prefill": prefill, "decode": decode}
+    overlap.sort(
+        key=lambda r: (
+            int(r.get("target_tokens") or 0),
+            int(r.get("waking_prefills") or 0),
+            str(r.get("case_id") or ""),
+        )
+    )
+    sessions.sort(
+        key=lambda r: (
+            int(r.get("num_sessions") or 0),
+            int(r.get("session_tokens") or 0),
+            str(r.get("case_id") or ""),
+        )
+    )
+    return {
+        "prefill": prefill,
+        "decode": decode,
+        "overlap": overlap,
+        "sessions": sessions,
+    }
 
 
 def build_publish_bundle(run_dirs: list[Path | str]) -> dict[str, Any]:
@@ -208,6 +266,90 @@ def _render_markdown(entries: list[dict[str, Any]]) -> str:
                 agg_tps = f"{row['aggregate_tok_s']:.1f}" if isinstance(row.get("aggregate_tok_s"), (int, float)) else "n/a"
                 lines.append(
                     f"| {model_lbl} | {row.get('prompt_kind', 'n/a')} | {row.get('concurrency', 'n/a')} | {m_ttft} | {ps_tps} | {agg_tps} |"
+                )
+
+    has_overlap = any(bool(entry["perf"].get("overlap")) for entry in entries)
+    if has_overlap:
+        lines.extend(["", "## Perf Multi-Bot Overlap Contention", ""])
+        lines.append(
+            "| Model | Case | Wake TTFT med/max (s) | Wake Prefill tok/s | Overlap Decode tok/s | Max ITL (s) |"
+        )
+        lines.append("|---|---|---|---|---|---|")
+        for entry in entries:
+            model_lbl = _model_label(entry["meta"])
+            for row in entry["perf"].get("overlap") or []:
+                w_med = (
+                    f"{row['wake_ttft_median_s']:.2f}"
+                    if isinstance(row.get("wake_ttft_median_s"), (int, float))
+                    else "n/a"
+                )
+                w_max = (
+                    f"{row['wake_ttft_max_s']:.2f}"
+                    if isinstance(row.get("wake_ttft_max_s"), (int, float))
+                    else "n/a"
+                )
+                w_pf = (
+                    f"{row['wake_prefill_tok_s_median']:.1f}"
+                    if isinstance(row.get("wake_prefill_tok_s_median"), (int, float))
+                    else "n/a"
+                )
+                ov_val = (
+                    row["active_overlap_decode_tok_s_median"]
+                    if isinstance(row.get("active_overlap_decode_tok_s_median"), (int, float))
+                    else row.get("active_decode_tok_s_median")
+                )
+                ov_dec = f"{ov_val:.1f}" if isinstance(ov_val, (int, float)) else "n/a"
+                m_itl = (
+                    f"{row['active_overlap_max_itl_s']:.2f}"
+                    if isinstance(row.get("active_overlap_max_itl_s"), (int, float))
+                    else "n/a"
+                )
+                lines.append(
+                    f"| {model_lbl} | {row.get('case_id', 'n/a')} | {w_med} / {w_max} | {w_pf} | {ov_dec} | {m_itl} |"
+                )
+
+    has_sessions = any(bool(entry["perf"].get("sessions")) for entry in entries)
+    if has_sessions:
+        lines.extend(["", "## Perf Multi-Bot Session Cache", ""])
+        lines.append(
+            "| Model | Case | Cold Wall / Max TTFT (s) | Resume TTFT med/max (s) | Resume Decode tok/s | Eviction Suspects |"
+        )
+        lines.append("|---|---|---|---|---|---|")
+        for entry in entries:
+            model_lbl = _model_label(entry["meta"])
+            for row in entry["perf"].get("sessions") or []:
+                c_w = (
+                    f"{row['cold_wall_s']:.1f}"
+                    if isinstance(row.get("cold_wall_s"), (int, float))
+                    else "n/a"
+                )
+                c_m = (
+                    f"{row['cold_ttft_max_s']:.1f}"
+                    if isinstance(row.get("cold_ttft_max_s"), (int, float))
+                    else "n/a"
+                )
+                r_med = (
+                    f"{row['resume_ttft_median_s']:.2f}"
+                    if isinstance(row.get("resume_ttft_median_s"), (int, float))
+                    else "n/a"
+                )
+                r_max = (
+                    f"{row['resume_ttft_max_s']:.2f}"
+                    if isinstance(row.get("resume_ttft_max_s"), (int, float))
+                    else "n/a"
+                )
+                r_dec = (
+                    f"{row['resume_decode_tok_s_median']:.1f}"
+                    if isinstance(row.get("resume_decode_tok_s_median"), (int, float))
+                    else "n/a"
+                )
+                ev = (
+                    f"{row.get('eviction_suspects')}/{row.get('resume_turns_total')}"
+                    if row.get("resume_turns_total") is not None
+                    else "n/a"
+                )
+                lines.append(
+                    f"| {model_lbl} | {row.get('case_id', 'n/a')} | {c_w} / {c_m} | {r_med} / {r_max} | {r_dec} | {ev} |"
                 )
 
     return "\n".join(lines) + "\n"
