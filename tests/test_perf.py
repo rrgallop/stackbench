@@ -194,10 +194,13 @@ def _streaming_sse_response(
 def test_bot_overlap_contention_case_measures_overlap_window(tmp_path) -> None:
     lock = threading.Lock()
     seen_roles: list[str] = []
+    seen_max_tokens: list[Any] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         payload = json.loads(request.content.decode("utf-8"))
         sys_msg = payload["messages"][0]["content"]
+        with lock:
+            seen_max_tokens.append(payload.get("max_tokens"))
         if "Active Bot" in sys_msg:
             with lock:
                 seen_roles.append("active")
@@ -228,8 +231,6 @@ def test_bot_overlap_contention_case_measures_overlap_window(tmp_path) -> None:
         cold_prompt_tokens=1024,
         active_decoders=2,
         waking_prefills=2,
-        decoder_max_tokens=128,
-        wake_max_tokens=32,
         settle_s=0.01,
     )
     res = case.run(client, RunContext(repeat=0, seed=None, extra={"transcripts_dir": str(tdir)}))
@@ -238,6 +239,7 @@ def test_bot_overlap_contention_case_measures_overlap_window(tmp_path) -> None:
     assert res.steps == 4
     assert seen_roles.count("active") == 2
     assert seen_roles.count("wake") == 2
+    assert all(mt is None for mt in seen_max_tokens)
     assert res.details["kind"] == "overlap"
     assert res.details["workload"] == "multi_bot_handoff"
     assert res.details["decoders_overlapping"] == 2
@@ -300,7 +302,7 @@ def test_multi_session_cache_case_preserves_prefix_and_flags_eviction(tmp_path) 
         transport=httpx.MockTransport(handler),
     )
     tdir = tmp_path / "transcripts"
-    case = MultiSessionCacheCase(num_sessions=3, session_tokens=1024, rounds=3, max_tokens=64)
+    case = MultiSessionCacheCase(num_sessions=3, session_tokens=1024, rounds=3)
     res = case.run(client, RunContext(repeat=0, seed=None, extra={"transcripts_dir": str(tdir)}))
 
     assert res.status == "pass"

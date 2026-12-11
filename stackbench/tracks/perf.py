@@ -91,9 +91,9 @@ ACTIVE_BOT_REPLY_PROMPT = (
 )
 
 SESSION_FOLLOWUP_PROMPTS: tuple[str, ...] = (
-    "Peer bot follow-up: list the three highest-latency service events from the log above and state the affected regions concisely.",
-    "Peer bot follow-up: summarize which components showed elevated queue depth and recommend one triage step in two sentences.",
-    "Peer bot follow-up: confirm whether storage or ledger events appeared in the final third of the log in two sentences.",
+    "Peer bot follow-up: break down the highest-latency service events from the log above by region and component, explain what failure modes they point to, and propose an investigation plan.",
+    "Peer bot follow-up: analyze which components showed sustained queue-depth spikes, compare them against the regions you flagged earlier, and draft concrete triage steps and rollback guardrails.",
+    "Peer bot follow-up: review storage, indexer, and ledger activity in the final third of the log, explain how it interacts with the earlier bottlenecks, and write a final handoff summary.",
 )
 
 
@@ -681,8 +681,8 @@ class BotOverlapContentionCase:
     cold_prompt_tokens: int
     active_decoders: int = 2
     waking_prefills: int = 1
-    decoder_max_tokens: int = 2048
-    wake_max_tokens: int = 128
+    decoder_max_tokens: int | None = None
+    wake_max_tokens: int | None = None
     settle_s: float = 0.5
     track: str = "perf"
     case_id: str = ""
@@ -839,13 +839,14 @@ class BotOverlapContentionCase:
             messages = [
                 {
                     "role": "system",
-                    "content": f"You are Idle Bot {idx + 1}, just woken by a peer bot message. Reply concisely.",
+                    "content": f"You are Idle Bot {idx + 1}, just woken by a peer bot message. Write a thorough, structured handoff report.",
                 },
                 {
                     "role": "user",
                     "content": (
                         f"{wake_prefixes[idx]}\n"
-                        "Peer bot handoff: summarize the main latency and queue patterns in the log above in 3 concise bullet points."
+                        "Peer bot handoff: analyze the service log above in detail, covering latency outliers by region, "
+                        "queue-depth hotspots by component, and concrete next steps for the team."
                     ),
                 },
             ]
@@ -1117,7 +1118,7 @@ class MultiSessionCacheCase:
     num_sessions: int
     session_tokens: int
     rounds: int = 3
-    max_tokens: int = 256
+    max_tokens: int | None = None
     track: str = "perf"
     case_id: str = ""
     description: str = ""
@@ -1212,13 +1213,14 @@ class MultiSessionCacheCase:
                 [
                     {
                         "role": "system",
-                        "content": f"You are Bot Session {idx + 1} in a multi-bot workspace. Answer concisely.",
+                        "content": f"You are Bot Session {idx + 1} in a multi-bot workspace. Provide thorough, structured engineering analysis.",
                     },
                     {
                         "role": "user",
                         "content": (
                             f"{prefix}\n"
-                            "Initial peer request: summarize the main service patterns in the log above in 3 concise sentences."
+                            "Initial peer request: analyze the service log above in detail, breaking down latency patterns by region, "
+                            "queue-depth hotspots by component, and recommended follow-up actions."
                         ),
                     },
                 ]
