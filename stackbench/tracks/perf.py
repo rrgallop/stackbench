@@ -83,17 +83,19 @@ DECODE_PROMPTS: dict[str, str] = {
 
 ACTIVE_BOT_REPLY_PROMPT = (
     "You are an active coordination bot replying to a user after delegating background work to peer bots. "
-    "Write a thorough, multi-section operational handoff covering: "
-    "(1) scheduler and queue architecture, (2) KV-cache residency and eviction failure modes, "
-    "(3) chunked prefill versus decode latency trade-offs, (4) timeout and retry semantics across services, "
-    "(5) observability signals to watch during multi-bot bursts, and (6) rollback procedures. "
-    "Be detailed and complete in every section."
+    "Write a focused, ~700-word operational handoff note covering four short sections: "
+    "(1) scheduler and queue behavior under concurrent bursts, (2) KV-cache residency and eviction risks, "
+    "(3) chunked prefill versus inter-token latency trade-offs, and (4) the three highest-signal metrics to monitor. "
+    "Keep it concrete and well-structured without turning it into a full manual."
 )
 
 SESSION_FOLLOWUP_PROMPTS: tuple[str, ...] = (
-    "Peer bot follow-up: break down the highest-latency service events from the log above by region and component, explain what failure modes they point to, and propose an investigation plan.",
-    "Peer bot follow-up: analyze which components showed sustained queue-depth spikes, compare them against the regions you flagged earlier, and draft concrete triage steps and rollback guardrails.",
-    "Peer bot follow-up: review storage, indexer, and ledger activity in the final third of the log, explain how it interacts with the earlier bottlenecks, and write a final handoff summary.",
+    "Peer bot follow-up: without counting or aggregating rows from the log above, write a ~350-word design note "
+    "on how you would structure an ingestion pipeline and retention policy for records in that format.",
+    "Peer bot follow-up: without scanning every row, write a ~350-word triage playbook covering the three failure modes "
+    "most likely to degrade a multi-region service emitting records like the ones above, including concrete rollback checks.",
+    "Peer bot follow-up: without computing per-row statistics, write a ~350-word handoff summary proposing alert thresholds, "
+    "dashboard panels, and ownership boundaries for the team operating those services.",
 )
 
 
@@ -839,14 +841,15 @@ class BotOverlapContentionCase:
             messages = [
                 {
                     "role": "system",
-                    "content": f"You are Idle Bot {idx + 1}, just woken by a peer bot message. Write a thorough, structured handoff report.",
+                    "content": f"You are Idle Bot {idx + 1}, just woken by a peer bot message. Write a focused ~400-word operational reply.",
                 },
                 {
                     "role": "user",
                     "content": (
                         f"{wake_prefixes[idx]}\n"
-                        "Peer bot handoff: analyze the service log above in detail, covering latency outliers by region, "
-                        "queue-depth hotspots by component, and concrete next steps for the team."
+                        "Peer bot handoff: do not scan or compute aggregate statistics across all rows in the log above. "
+                        "Using the schema and a handful of sample records, write a ~400-word operational note describing "
+                        "the record format, which three service/event types you would alert on first, and how you would build a streaming parser for it."
                     ),
                 },
             ]
@@ -1213,14 +1216,15 @@ class MultiSessionCacheCase:
                 [
                     {
                         "role": "system",
-                        "content": f"You are Bot Session {idx + 1} in a multi-bot workspace. Provide thorough, structured engineering analysis.",
+                        "content": f"You are Bot Session {idx + 1} in a multi-bot workspace. Write focused ~350-word engineering replies without scanning every row.",
                     },
                     {
                         "role": "user",
                         "content": (
                             f"{prefix}\n"
-                            "Initial peer request: analyze the service log above in detail, breaking down latency patterns by region, "
-                            "queue-depth hotspots by component, and recommended follow-up actions."
+                            "Initial peer request: do not count or compute aggregate statistics across all rows in the log above. "
+                            "Using the record format shown, write a ~350-word engineering note describing the schema, "
+                            "key observability fields, and the first three alerting rules you would configure."
                         ),
                     },
                 ]
